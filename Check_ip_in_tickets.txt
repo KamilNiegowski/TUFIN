@@ -2,7 +2,7 @@ import requests
 from requests.auth import HTTPBasicAuth
 
 # Konfiguracja
-base_url = 'https://tufintest.centrala.bzwbk/securechangeworkflow/api/securechange/'
+base_url = 'URL'
 username = 'USERNAME'
 password = 'PASSWORD'
 ip_to_check = input("Wprowadź adres IP do sprawdzenia: ")
