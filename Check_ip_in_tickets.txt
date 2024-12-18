@@ -17,17 +17,31 @@ max_tickets_per_request = 100
 def extract_ip_addresses(access_request, key):
     """Wyciąga adresy IP z listy źródeł (sources) lub celów (destinations)."""
     key_suffix = "source" if key == "sources" else "destination"
-    sub_data = access_request.get(key, {})
-    if not isinstance(sub_data, dict):  # Upewnij się, że sub_data to słownik
-        return []
-    entries = sub_data.get(key_suffix, [])
-    if not isinstance(entries, list):  # Upewnij się, że entries to lista
-        return []
-    return [
-        entry.get("ip_address")
-        for entry in entries
-        if isinstance(entry, dict) and "ip_address" in entry
-    ]
+    
+    # Sprawdź, czy access_request to lista
+    if isinstance(access_request, list):
+        ip_addresses = []
+        for req in access_request:  # Iteruj po elementach listy
+            if isinstance(req, dict):  # Sprawdź, czy każdy element listy to słownik
+                entries = req.get(key, {}).get(key_suffix, [])
+                ip_addresses.extend([
+                    entry.get("ip_address")
+                    for entry in entries
+                    if isinstance(entry, dict) and "ip_address" in entry
+                ])
+        return ip_addresses
+
+    # Jeśli access_request jest słownikiem, przetwarzamy go bez zmian
+    elif isinstance(access_request, dict):
+        entries = access_request.get(key, {}).get(key_suffix, [])
+        return [
+            entry.get("ip_address")
+            for entry in entries
+            if isinstance(entry, dict) and "ip_address" in entry
+        ]
+    
+    # W innych przypadkach zwróć pustą listę
+    return []
 
 # Pobierz listę ticketów z paginacją
 start = 0
@@ -94,17 +108,16 @@ for ticket in all_tickets:
 
     # Sprawdź źródła i cele w polach
     for field in ticket_details.get('fields', {}).get('field', []):
-        if field.get('@xsi.type') == 'multi_access_request':
-            access_request = field.get('access_request', {})
-
-            # Pobierz wszystkie źródła i cele
-            sources = extract_ip_addresses(access_request, 'sources')
-            destinations = extract_ip_addresses(access_request, 'destinations')
-
-            # Sprawdź wszystkie adresy w źródłach i celach
-            if ip_to_check in sources or ip_to_check in destinations:
-                tickets_with_ip.append((ticket_id, close_date))
-                break  # Możemy przerwać dalsze sprawdzanie tego ticketu
+       if field.get("@xsi.type") == "multi_access_request":
+    access_request = field.get("access_request", {})
+    
+    # Pobierz źródła i cele
+    sources = extract_ip_addresses(access_request, "sources")
+    destinations = extract_ip_addresses(access_request, "destinations")
+    
+    # Sprawdź, czy `ip_to_check` jest w źródłach lub celach
+    if ip_to_check in sources or ip_to_check in destinations:
+        tickets_with_ip.append((ticket_id, close_date))
 
 # Usunięcie duplikatów w liście ticketów
 tickets_with_ip = list(set(tickets_with_ip))
