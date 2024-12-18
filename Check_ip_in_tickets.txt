@@ -10,50 +10,75 @@ ip_to_check = input("Wprowadź adres IP do sprawdzenia: ")
 # Nagłówki
 headers = {'Accept': 'application/json'}
 
+# Maksymalna liczba ticketów na jedno żądanie
+max_tickets_per_request = 100
+
 # Funkcja do wyciągania adresów IP ze źródeł lub celów
 def extract_ip_addresses(access_request, key):
+    """Wyciąga adresy IP z listy źródeł lub celów."""
     return [
         entry.get('ip_address')
-        for entry in access_request.get(key, {}).get(key[:-1], [])
-        if entry.get('ip_address')
+        for entry in access_request.get(key, {}).get('entry', [])
+        if 'ip_address' in entry
     ]
 
-# Pobierz listę ticketów
-response = requests.get(
-    url=f'{base_url}/tickets',
-    auth=HTTPBasicAuth(username, password),
-    headers=headers,
-    verify=False
-)
+# Pobierz listę ticketów z paginacją
+start = 0
+all_tickets = []
 
-# Sprawdź odpowiedź
-if response.status_code != 200:
-    print(f"Błąd pobierania ticketów: {response.status_code}")
-    exit()
-
-# Wydrukowanie odpowiedzi JSON
-tickets_response = response.json()
-tickets_list = tickets_response.get('tickets', {}).get('ticket', [])
-
-print("Cała odpowiedź JSON dla ticketów:")
-print(tickets_response)
-print(f"Znaleziono {len(tickets_list)} ticketów.")
-
-# Iteracja po każdym tickecie
-for ticket in tickets_list:
-    ticket_id = ticket['id']
-    print(f"\nPrzetwarzanie ticketu ID: {ticket_id}")
-
-    # Pobranie szczegółów ticketu
-    ticket_details = requests.get(
-        url=f'{base_url}/tickets/{ticket_id}',
+while True:
+    print(f"Pobieranie ticketów od start: {start}")
+    response = requests.get(
+        url=f'{base_url}/tickets?start.json={start}&limit={max_tickets_per_request}',
         auth=HTTPBasicAuth(username, password),
         headers=headers,
         verify=False
-    ).json()
+    )
+    
+    # Sprawdź odpowiedź
+    if response.status_code != 200:
+        print(f"Błąd pobierania ticketów: {response.status_code}")
+        break
 
-    print("Szczegóły ticketu:")
-    print(ticket_details)
+    # Parsowanie JSON
+    tickets_response = response.json()
+    tickets_list = tickets_response.get('tickets', {}).get('ticket', [])
+
+    # Dodaj pobrane ticket do listy
+    all_tickets.extend(tickets_list)
+
+    # Jeśli liczba ticketów jest mniejsza niż maksymalna liczba na zapytanie, kończymy
+    if len(tickets_list) < max_tickets_per_request:
+        break
+
+    # Zwiększ start
+    start += max_tickets_per_request
+
+print(f"Znaleziono {len(all_tickets)} ticketów.")
+
+# Iteracja po każdym tickecie
+for ticket in all_tickets:
+    ticket_id = ticket['id']
+    ticket_status = ticket.get('status', '')
+
+    # Sprawdź status ticketu
+    if ticket_status != "Ticket Closed":
+        print(f"Pomijam ticket ID: {ticket_id} (status: {ticket_status})")
+        continue
+
+    print(f"\nPrzetwarzanie ticketu ID: {ticket_id} (status: {ticket_status})")
+
+    # Pobranie szczegółów ticketu
+    try:
+        ticket_details = requests.get(
+            url=f'{base_url}/tickets/{ticket_id}',
+            auth=HTTPBasicAuth(username, password),
+            headers=headers,
+            verify=False
+        ).json()
+    except ValueError as e:
+        print(f"Błąd parsowania JSON dla ticketu {ticket_id}: {e}")
+        continue
 
     for step in ticket_details.get('steps', {}).get('step', []):
         print(f"  Step ID: {step.get('id')}")
