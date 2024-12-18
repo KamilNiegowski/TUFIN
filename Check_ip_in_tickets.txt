@@ -25,6 +25,7 @@ def extract_ip_addresses(access_request, key):
 # Pobierz listę ticketów z paginacją
 start = 0
 all_tickets = []
+tickets_with_ip = []  # Lista ticketów, w których znaleziono dany adres IP
 
 while True:
     print(f"Pobieranie ticketów od start: {start}")
@@ -44,11 +45,17 @@ while True:
     tickets_response = response.json()
     tickets_list = tickets_response.get('tickets', {}).get('ticket', [])
 
-    # Dodaj pobrane ticket do listy
+    # Jeśli lista ticketów jest pusta, kończymy paginację
+    if not tickets_list:
+        print("Nie znaleziono więcej ticketów. Kończę paginację.")
+        break
+
+    # Dodaj pobrane tickety do listy
     all_tickets.extend(tickets_list)
 
-    # Jeśli liczba ticketów jest mniejsza niż maksymalna liczba na zapytanie, kończymy
+    # Jeśli liczba zwróconych ticketów jest mniejsza niż limit, kończymy
     if len(tickets_list) < max_tickets_per_request:
+        print("Osiągnięto koniec listy ticketów.")
         break
 
     # Zwiększ start
@@ -60,16 +67,14 @@ print(f"Znaleziono {len(all_tickets)} ticketów.")
 for ticket in all_tickets:
     ticket_id = ticket['id']
     ticket_status = ticket.get('status', '')
+    close_date = ticket.get('close_date', 'Brak daty zamknięcia')  # Pobranie daty zamknięcia
 
     # Sprawdź status ticketu
     if ticket_status != "Ticket Closed":
-        print(f"Pomijam ticket ID: {ticket_id} (status: {ticket_status})")
         continue
 
-    print(f"\nPrzetwarzanie ticketu ID: {ticket_id} (status: {ticket_status})")
-
-    # Pobranie szczegółów ticketu
     try:
+        # Pobranie szczegółów ticketu
         ticket_details = requests.get(
             url=f'{base_url}/tickets/{ticket_id}',
             auth=HTTPBasicAuth(username, password),
@@ -80,25 +85,27 @@ for ticket in all_tickets:
         print(f"Błąd parsowania JSON dla ticketu {ticket_id}: {e}")
         continue
 
-    for step in ticket_details.get('steps', {}).get('step', []):
-        print(f"  Step ID: {step.get('id')}")
+    # Sprawdź źródła i cele w polach
+    for field in ticket_details.get('fields', {}).get('field', []):
+        if field.get('@xsi.type') == 'multi_access_request':
+            access_request = field.get('access_request', {})
 
-        tasks = step.get('tasks', {}).get('task', {})
-        fields = tasks.get('fields', {}).get('field', [])
+            # Pobierz wszystkie źródła i cele
+            sources = extract_ip_addresses(access_request, 'sources')
+            destinations = extract_ip_addresses(access_request, 'destinations')
 
-        if not fields:
-            print("  Brak pola 'fields'. Pomijam krok.")
-            continue
+            # Sprawdź wszystkie adresy w źródłach i celach
+            if ip_to_check in sources or ip_to_check in destinations:
+                tickets_with_ip.append((ticket_id, close_date))
+                break  # Możemy przerwać dalsze sprawdzanie tego ticketu
 
-        for field in fields:
-            if field.get('@xsi.type') == 'multi_access_request':
-                access_request = field.get('access_request', {})
-                
-                sources = extract_ip_addresses(access_request, 'sources')
-                destinations = extract_ip_addresses(access_request, 'destinations')
+# Usunięcie duplikatów w liście ticketów
+tickets_with_ip = list(set(tickets_with_ip))
 
-                print(f"    Źródła: {sources}")
-                print(f"    Cele: {destinations}")
-
-                if ip_to_check in sources or ip_to_check in destinations:
-                    print(f"Adres IP {ip_to_check} znaleziono w tickecie {ticket_id}")
+# Wyświetlenie wyników
+if tickets_with_ip:
+    print(f"\nAdres IP {ip_to_check} znaleziono w następujących ticketach:")
+    for ticket_id, close_date in tickets_with_ip:
+        print(f" - Ticket ID: {ticket_id}, Data zamknięcia: {close_date}")
+else:
+    print(f"\nAdres IP {ip_to_check} nie został znaleziony w żadnym tickecie.")
