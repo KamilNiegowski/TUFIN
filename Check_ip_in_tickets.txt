@@ -17,35 +17,18 @@ max_tickets_per_request = 100
 def extract_ip_addresses(access_request, key):
     """Wyciąga adresy IP z listy źródeł (sources) lub celów (destinations)."""
     key_suffix = "source" if key == "sources" else "destination"
-    
-    # Sprawdź, czy access_request to słownik
-    if not isinstance(access_request, dict):
-        print(f"Błąd: Oczekiwano słownika dla access_request, ale otrzymano: {type(access_request)}")
-        print(f"Dane access_request: {access_request}")
-        return []
-    
     sub_data = access_request.get(key, {})
-    
-    # Sprawdź, czy sub_data to słownik
-    if not isinstance(sub_data, dict):
-        print(f"Błąd: Oczekiwano słownika dla {key}, ale otrzymano: {type(sub_data)}")
-        print(f"Dane {key}: {sub_data}")
+    if not isinstance(sub_data, dict):  # Upewnij się, że sub_data to słownik
         return []
-    
     entries = sub_data.get(key_suffix, [])
-    
-    # Sprawdź, czy entries to lista
-    if not isinstance(entries, list):
-        print(f"Błąd: Oczekiwano listy w {key_suffix}, ale otrzymano: {type(entries)}")
-        print(f"Dane {key_suffix}: {entries}")
+    if not isinstance(entries, list):  # Upewnij się, że entries to lista
         return []
-    
-    # Wyciąganie adresów IP
     return [
         entry.get("ip_address")
         for entry in entries
         if isinstance(entry, dict) and "ip_address" in entry
     ]
+
 # Pobierz listę ticketów z paginacją
 start = 0
 all_tickets = []
