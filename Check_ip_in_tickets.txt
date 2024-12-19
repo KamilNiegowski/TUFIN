@@ -19,10 +19,6 @@ headers = {'Accept': 'application/json'}
 max_tickets_per_request = 100
 
 def extract_ip_addresses(access_request, key):
-    """
-    Wyciąga adresy IP z 'sources' lub 'destinations'.
-    key: 'sources' lub 'destinations'.
-    """
     key_suffix = "source" if key == "sources" else "destination"
 
     if isinstance(access_request, list):
@@ -89,7 +85,6 @@ for ticket in all_tickets:
     ticket_status = ticket.get('status', '')
     close_date = ticket.get('close_date', 'Brak daty zamknięcia')
 
-    # Interesują nas tylko zamknięte tickety
     if ticket_status != "Ticket Closed":
         continue
 
@@ -117,7 +112,6 @@ for ticket in all_tickets:
     if isinstance(steps, dict):
         steps = [steps]
 
-    # Szukamy pierwszego stepu, w którym jest task o statusie DONE
     step_with_done_task = None
     done_task = None
 
@@ -143,39 +137,40 @@ for ticket in all_tickets:
 
     found_ip = False
     found_in = None
-    action = None
+    action_val = 'Brak informacji o akcji'
 
     for field in fields:
-       if field.get('@xsi.type') == 'multi_access_request':
-        access_request = field.get('access_request', {})
-        sources = extract_ip_addresses(access_request, 'sources')
-        destinations = extract_ip_addresses(access_request, 'destinations')
+        if field.get('@xsi.type') == 'multi_access_request':
+            access_request = field.get('access_request', {})
 
-        # Pobieramy 'action' uwzględniając, że access_request może być listą lub słownikiem
-        if isinstance(access_request, list):
-            action_val = 'Brak informacji o akcji'
-            for req in access_request:
-                if isinstance(req, dict) and 'action' in req:
-                    action_val = req.get('action', 'Brak informacji o akcji')
-                    break
-        else:
-            action_val = access_request.get('action', 'Brak informacji o akcji')
+            sources = extract_ip_addresses(access_request, 'sources')
+            destinations = extract_ip_addresses(access_request, 'destinations')
 
-        if ip_to_check in sources:
-            found_in = "sources"
-            found_ip = True
-        elif ip_to_check in destinations:
-            found_in = "destinations"
-            found_ip = True
+            # Pobranie action z access_request - bez zmian, bez domyślnego przypisywania niczego innego niż brak informacji
+            # Jeśli access_request to lista:
+            if isinstance(access_request, list):
+                for req in access_request:
+                    if isinstance(req, dict) and 'action' in req:
+                        action_val = req.get('action', 'Brak informacji o akcji')
+                        break
+            elif isinstance(access_request, dict):
+                action_val = access_request.get('action', 'Brak informacji o akcji')
 
-        if found_ip:
-            tickets_with_ip.append((ticket_id, close_date, found_in, action_val))
-            break
+            if ip_to_check in sources:
+                found_in = "sources"
+                found_ip = True
+            elif ip_to_check in destinations:
+                found_in = "destinations"
+                found_ip = True
+
+            if found_ip:
+                # Tutaj tylko dodajemy to, co faktycznie znaleźliśmy
+                tickets_with_ip.append((ticket_id, close_date, found_in, action_val))
+                break
 
     if found_ip:
         continue
 
-# Usuwamy duplikaty (jeśli by się zdarzyły)
 tickets_with_ip = list(set(tickets_with_ip))
 
 if tickets_with_ip:
