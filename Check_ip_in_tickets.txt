@@ -136,60 +136,49 @@ for ticket in all_tickets:
         fields = [fields]
 
     found_ip = False
-    found_in = None
-    action_val = 'Brak informacji o akcji'
 
-   for field in fields:
-    if field.get('@xsi.type') == 'multi_access_request':
-        access_request = field.get('access_request', {})
+    for field in fields:
+        if field.get('@xsi.type') == 'multi_access_request':
+            access_request = field.get('access_request', {})
 
-        # Zakładamy, że w access_request może być wiele połączeń
-        # Jeśli access_request jest słownikiem, traktujemy go jako listę jednego elementu
-        if isinstance(access_request, dict):
-            access_request = [access_request]
+            # Jeśli access_request jest słownikiem, zróbmy z niego listę jednoelementową
+            # aby ujednolicić przetwarzanie
+            if isinstance(access_request, dict):
+                access_request = [access_request]
 
-        # Teraz access_request jest listą (być może jednego lub wielu elementów)
-        # Każdy element (req) to słownik reprezentujący jedno połączenie
-        for req in access_request:
-            if isinstance(req, dict):
-                # Wyciągnięcie IP z sources i destinations dla konkretnego połączenia
-                sources = extract_ip_addresses(req, 'sources')
-                destinations = extract_ip_addresses(req, 'destinations')
+            # Teraz mamy listę połączeń w access_request
+            for req in access_request:
+                if isinstance(req, dict):
+                    sources = extract_ip_addresses(req, 'sources')
+                    destinations = extract_ip_addresses(req, 'destinations')
+                    action_val = req.get('action', 'Brak informacji o akcji')
+                    connection_status = req.get('status', 'Brak informacji o statusie')
 
-                # Pobranie action i status z tego połączenia
-                action_val = req.get('action', 'Brak informacji o akcji')
-                connection_status = req.get('status', 'Brak informacji o statusie')
+                    if ip_to_check in sources:
+                        found_in = "sources"
+                        found_ip = True
+                    elif ip_to_check in destinations:
+                        found_in = "destinations"
+                        found_ip = True
+                    else:
+                        found_ip = False
 
-                # Sprawdzenie czy ip_to_check jest w sources lub destinations tego połączenia
-                if ip_to_check in sources:
-                    found_in = "sources"
-                    found_ip = True
-                elif ip_to_check in destinations:
-                    found_in = "destinations"
-                    found_ip = True
-                else:
-                    found_ip = False
+                    if found_ip:
+                        tickets_with_ip.append((ticket_id, close_date, found_in, action_val, connection_status))
+                        break
 
-                if found_ip:
-                    # Jeśli znaleziono IP w tym konkretnym połączeniu, dodajemy informacje
-                    # do tickets_with_ip, w tym action i status pobrane z 'req'
-                    tickets_with_ip.append((ticket_id, close_date, found_in, action_val, connection_status))
-                    # Możemy przerwać dalsze przetwarzanie tego pola,
-                    # jeśli interesuje nas tylko pierwsze znalezione IP
-                    break
-
-        # Jeśli znaleźliśmy IP w którymś z połączeń, można opcjonalnie przerwać pętlę pól
-        if found_ip:
-            break
+            if found_ip:
+                break
 
     if found_ip:
         continue
 
+# Usuwamy duplikaty na wypadek powtórzeń
 tickets_with_ip = list(set(tickets_with_ip))
 
 if tickets_with_ip:
     print(f"\nAdres IP {ip_to_check} znaleziono w następujących ticketach:")
-    for t_id, c_date, location, action_val in tickets_with_ip:
-        print(f" - Ticket ID: {t_id}, Data zamknięcia: {c_date}, Znaleziono w: {location}, Action: {action_val}")
+    for t_id, c_date, location, action_val, conn_status in tickets_with_ip:
+        print(f" - Ticket ID: {t_id}, Data zamknięcia: {c_date}, Znaleziono w: {location}, Action: {action_val}, Connection Status: {conn_status}")
 else:
     print(f"\nAdres IP {ip_to_check} nie został znaleziony w żadnym tickecie.")
