@@ -1,10 +1,18 @@
+import json
 import requests
 from requests.auth import HTTPBasicAuth
+import warnings
 
-# Konfiguracja
-base_url = 'URL'
-username = 'USERNAME'
-password = 'PASSWORD'
+# Wczytaj konfigurację
+with open('config.json', 'r') as config_file:
+    config = json.load(config_file)
+
+warnings.filterwarnings("ignore")
+
+# Dane konfiguracyjne
+username = config['tufin']['username']
+password = config['tufin']['password']
+base_url = config['tufin']['change_test']
 ip_to_check = input("Wprowadź adres IP do sprawdzenia: ")
 
 # Nagłówki
@@ -13,35 +21,34 @@ headers = {'Accept': 'application/json'}
 # Maksymalna liczba ticketów na jedno żądanie
 max_tickets_per_request = 100
 
+
 # Funkcja do wyciągania adresów IP ze źródeł lub celów
 def extract_ip_addresses(access_request, key):
     """Wyciąga adresy IP z listy źródeł (sources) lub celów (destinations)."""
     key_suffix = "source" if key == "sources" else "destination"
-    
-    # Sprawdź, czy access_request to lista
+    ip_addresses = []
+
     if isinstance(access_request, list):
-        ip_addresses = []
-        for req in access_request:  # Iteruj po elementach listy
-            if isinstance(req, dict):  # Sprawdź, czy każdy element listy to słownik
+        # Iteruj po elementach listy
+        for req in access_request:
+            if isinstance(req, dict):
                 entries = req.get(key, {}).get(key_suffix, [])
                 ip_addresses.extend([
                     entry.get("ip_address")
                     for entry in entries
-                    if isinstance(entry, dict) and "ip_address" in entry
+                    if isinstance(entry, dict) and entry.get("type") == "IP" and "ip_address" in entry
                 ])
-        return ip_addresses
-
-    # Jeśli access_request jest słownikiem, przetwarzamy go bez zmian
     elif isinstance(access_request, dict):
+        # Przetwarzaj access_request jako słownik
         entries = access_request.get(key, {}).get(key_suffix, [])
-        return [
+        ip_addresses = [
             entry.get("ip_address")
             for entry in entries
-            if isinstance(entry, dict) and "ip_address" in entry
+            if isinstance(entry, dict) and entry.get("type") == "IP" and "ip_address" in entry
         ]
-    
-    # W innych przypadkach zwróć pustą listę
-    return []
+
+    return ip_addresses
+
 
 # Pobierz listę ticketów z paginacją
 start = 0
@@ -51,12 +58,12 @@ tickets_with_ip = []  # Lista ticketów, w których znaleziono dany adres IP
 while True:
     print(f"Pobieranie ticketów od start: {start}")
     response = requests.get(
-        url=f'{base_url}/tickets?start.json={start}&limit={max_tickets_per_request}',
+        url=f'{base_url}/tickets?start={start}&limit={max_tickets_per_request}',
         auth=HTTPBasicAuth(username, password),
         headers=headers,
         verify=False
     )
-    
+
     # Sprawdź odpowiedź
     if response.status_code != 200:
         print(f"Błąd pobierania ticketów: {response.status_code}")
@@ -87,7 +94,7 @@ print(f"Znaleziono {len(all_tickets)} ticketów.")
 # Iteracja po każdym tickecie
 for ticket in all_tickets:
     ticket_id = ticket['id']
-    ticket_status = ticket.get('status', '')
+    ticket_status = ticket.get('status', '')  # Pobierz status ticketu
     close_date = ticket.get('close_date', 'Brak daty zamknięcia')  # Pobranie daty zamknięcia
 
     # Sprawdź status ticketu
@@ -106,18 +113,22 @@ for ticket in all_tickets:
         print(f"Błąd parsowania JSON dla ticketu {ticket_id}: {e}")
         continue
 
-    # Sprawdź źródła i cele w polach
-    for field in ticket_details.get('fields', {}).get('field', []):
-       if field.get("@xsi.type") == "multi_access_request":
-    access_request = field.get("access_request", {})
-    
-    # Pobierz źródła i cele
-    sources = extract_ip_addresses(access_request, "sources")
-    destinations = extract_ip_addresses(access_request, "destinations")
-    
-    # Sprawdź, czy `ip_to_check` jest w źródłach lub celach
-    if ip_to_check in sources or ip_to_check in destinations:
-        tickets_with_ip.append((ticket_id, close_date))
+    # Przetwarzanie pól w ticket_details
+    first_step = ticket_details.get('steps', {}).get('step', [])[0]
+    tasks = first_step.get('tasks', {}).get('task', {})
+    fields = tasks.get('fields', {}).get('field', [])
+
+    for field in fields:
+        if field.get("@xsi.type") == "multi_access_request":
+            access_request = field.get("access_request", {})
+
+            # Pobierz źródła i cele
+            sources = extract_ip_addresses(access_request, "sources")
+            destinations = extract_ip_addresses(access_request, "destinations")
+
+            # Sprawdź wszystkie adresy w źródłach i celach
+            if ip_to_check in sources or ip_to_check in destinations:
+                tickets_with_ip.append((ticket_id, close_date))
 
 # Usunięcie duplikatów w liście ticketów
 tickets_with_ip = list(set(tickets_with_ip))
