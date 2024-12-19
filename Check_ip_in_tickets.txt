@@ -113,26 +113,32 @@ for ticket in all_tickets:
         print(f"Błąd parsowania JSON dla ticketu {ticket_id}: {e}")
         continue
 
-    # Sprawdź źródła i cele w polach
-    for ticket in tickets_response.get('tickets', {}).get('ticket', []):
-        ticket_id = ticket['id']
-        first_step = ticket.get('steps', {}).get('step', [])[0]
-        tasks = first_step.get('tasks', {}).get('task', {})
-        fields = tasks.get('fields', {}).get('field', [])
+    # Pobranie pierwszego kroku
+    first_step = ticket.get('steps', {}).get('step', [])[0]
+    tasks = first_step.get('tasks', {}).get('task', {})
 
-        for field in fields:
-            if field.get('@xsi.type') == 'multi_access_request':
-                access_request = field.get('access_request', {})
-                print(ticket_id)
-                print(access_request.get('sources', {}).get('source', [])[0])
+    # Sprawdź, czy status na poziomie task jest "ASSIGNED"
+    task_status = tasks.get('status', '')
+    if task_status != "ASSIGNED":
+        continue
 
-                # Pobierz wszystkie źródła i cele
-                sources = extract_ip_addresses(access_request, key='sources')
-                destinations = extract_ip_addresses(access_request, key='destinations')
+    # Pobierz pola fields
+    fields = tasks.get('fields', {}).get('field', [])
 
-                # Sprawdź wszystkie adresy w źródłach i celach
-                if ip_to_check in sources or ip_to_check in destinations:
-                    tickets_with_ip.append(ticket_id)
+    # Przetwarzaj tylko pierwszy element fields
+    if len(fields) > 0:
+        first_field = fields[0]
+        if first_field.get("@xsi.type") == "multi_access_request":
+            access_request = first_field.get("access_request", {})
+
+            # Pobierz źródła i cele
+            sources = extract_ip_addresses(access_request, "sources")
+            destinations = extract_ip_addresses(access_request, "destinations")
+
+            # Sprawdź, czy `ip_to_check` jest w źródłach lub celach
+            if ip_to_check in sources or ip_to_check in destinations:
+                tickets_with_ip.append((ticket_id, close_date))
+
 
 # Usuń duplikaty w liście ticketów
 tickets_with_ip = list(set(tickets_with_ip))
