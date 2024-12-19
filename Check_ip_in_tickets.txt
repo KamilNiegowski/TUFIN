@@ -53,7 +53,7 @@ tickets_with_ip = []
 while True:
     print(f"Pobieranie ticketów od start: {start}")
     response = requests.get(
-        url=f'{base_url}/tickets?start={start}&limit={max_tickets_per_request}',
+        url=f'{base_url}/tickets?start={start}&limit={max_tickets_per_request}&status=Ticked Closed',
         auth=HTTPBasicAuth(username, password),
         headers=headers,
         verify=False
