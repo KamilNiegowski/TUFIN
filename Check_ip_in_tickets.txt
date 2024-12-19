@@ -47,7 +47,7 @@ def extract_ip_addresses(access_request, key):
         return []
 
 start = 1830
-all_tickets = []
+all_tickets = []  # Lista ticketów zamkniętych
 tickets_with_ip = []
 
 while True:
@@ -70,7 +70,9 @@ while True:
         print("Nie znaleziono więcej ticketów. Kończę paginację.")
         break
 
-    all_tickets.extend(tickets_list)
+    # Dodajemy do all_tickets tylko zamknięte tickety
+    closed_tickets = [t for t in tickets_list if t.get('status') == "Ticket Closed"]
+    all_tickets.extend(closed_tickets)
 
     if len(tickets_list) < max_tickets_per_request:
         print("Osiągnięto koniec listy ticketów.")
@@ -78,15 +80,11 @@ while True:
 
     start += max_tickets_per_request
 
-print(f"Znaleziono {len(all_tickets)} ticketów.")
+print(f"Znaleziono {len(all_tickets)} zamkniętych ticketów.")
 
 for ticket in all_tickets:
     ticket_id = ticket['id']
-    ticket_status = ticket.get('status', '')
     close_date = ticket.get('close_date', 'Brak daty zamknięcia')
-
-    if ticket_status != "Ticket Closed":
-        continue
 
     try:
         detail_response = requests.get(
@@ -141,12 +139,9 @@ for ticket in all_tickets:
         if field.get('@xsi.type') == 'multi_access_request':
             access_request = field.get('access_request', {})
 
-            # Jeśli access_request jest słownikiem, zróbmy z niego listę jednoelementową
-            # aby ujednolicić przetwarzanie
             if isinstance(access_request, dict):
                 access_request = [access_request]
 
-            # Teraz mamy listę połączeń w access_request
             for req in access_request:
                 if isinstance(req, dict):
                     sources = extract_ip_addresses(req, 'sources')
@@ -173,7 +168,6 @@ for ticket in all_tickets:
     if found_ip:
         continue
 
-# Usuwamy duplikaty na wypadek powtórzeń
 tickets_with_ip = list(set(tickets_with_ip))
 
 if tickets_with_ip:
