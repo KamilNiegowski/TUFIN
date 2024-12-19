@@ -24,19 +24,39 @@ max_tickets_per_request = 100
 # Funkcja do wyciągania adresów IP ze źródeł lub celów
 def extract_ip_addresses(access_request, key):
     """
-    Wyciąga adresy IP z listy źródeł (sources) lub celów (destinations).
-    key: 'sources' lub 'destinations'
+    Wyciąga adresy IP z 'sources' lub 'destinations'.
+    key: 'sources' lub 'destinations'.
     """
     key_suffix = "source" if key == "sources" else "destination"
-    entries = access_request.get(key, {}).get(key_suffix, [])
-    if isinstance(entries, dict):
-        entries = [entries]
 
-    return [
-        entry.get("ip_address")
-        for entry in entries
-        if isinstance(entry, dict) and "ip_address" in entry
-    ]
+    if isinstance(access_request, list):
+        # Jeśli access_request jest listą, iterujemy po każdym elemencie.
+        ip_addresses = []
+        for req in access_request:
+            if isinstance(req, dict):
+                entries = req.get(key, {}).get(key_suffix, [])
+                if isinstance(entries, dict):
+                    entries = [entries]
+                ip_addresses.extend([
+                    entry.get("ip_address")
+                    for entry in entries
+                    if isinstance(entry, dict) and "ip_address" in entry
+                ])
+        return ip_addresses
+    elif isinstance(access_request, dict):
+        # Jeśli access_request jest słownikiem
+        entries = access_request.get(key, {}).get(key_suffix, [])
+        if isinstance(entries, dict):
+            entries = [entries]
+        return [
+            entry.get("ip_address")
+            for entry in entries
+            if isinstance(entry, dict) and "ip_address" in entry
+        ]
+    else:
+        # Jeśli nie jest ani listą, ani słownikiem, zwracamy pustą listę.
+        return []
+
 
 # Pobierz listę ticketów z paginacją
 start = 1830
