@@ -146,24 +146,31 @@ for ticket in all_tickets:
     action = None
 
     for field in fields:
-        if field.get('@xsi.type') == 'multi_access_request':
-            access_request = field.get('access_request', {})
-            sources = extract_ip_addresses(access_request, 'sources')
-            destinations = extract_ip_addresses(access_request, 'destinations')
+       if field.get('@xsi.type') == 'multi_access_request':
+        access_request = field.get('access_request', {})
+        sources = extract_ip_addresses(access_request, 'sources')
+        destinations = extract_ip_addresses(access_request, 'destinations')
 
-            # Pobranie wartości 'action' (zakładamy, że jest na tym samym poziomie co sources i destinations)
-            action = access_request.get('action', 'Brak informacji o akcji')
+        # Pobieramy 'action' uwzględniając, że access_request może być listą lub słownikiem
+        if isinstance(access_request, list):
+            action_val = 'Brak informacji o akcji'
+            for req in access_request:
+                if isinstance(req, dict) and 'action' in req:
+                    action_val = req.get('action', 'Brak informacji o akcji')
+                    break
+        else:
+            action_val = access_request.get('action', 'Brak informacji o akcji')
 
-            if ip_to_check in sources:
-                found_in = "sources"
-                found_ip = True
-            elif ip_to_check in destinations:
-                found_in = "destinations"
-                found_ip = True
+        if ip_to_check in sources:
+            found_in = "sources"
+            found_ip = True
+        elif ip_to_check in destinations:
+            found_in = "destinations"
+            found_ip = True
 
-            if found_ip:
-                tickets_with_ip.append((ticket_id, close_date, found_in, action))
-                break
+        if found_ip:
+            tickets_with_ip.append((ticket_id, close_date, found_in, action_val))
+            break
 
     if found_ip:
         continue
