@@ -1,1 +1,60 @@
+import json
+import csv
+import requests
+from requests.auth import HTTPBasicAuth
+import warnings
 
+# Wyłączanie ostrzeżeń HTTPS (opcjonalne)
+warnings.filterwarnings("ignore")
+
+# Wczytanie konfiguracji z pliku config.json
+with open('config.json', 'r') as config_file:
+    config = json.load(config_file)
+
+# Konfiguracja połączenia z API
+username = config['tufin']['username']
+password = config['tufin']['password']
+base_url = config['tufin']['securetrack_test_s2-d-sv-prod-sms']
+headers = {'Accept': 'application/json'}
+
+# Pobieranie danych z API
+print("Pobieranie danych z API...")
+try:
+    response = requests.get(f"{base_url}/network_objects", headers=headers, auth=HTTPBasicAuth(username, password), verify=False)
+    response.raise_for_status()
+    data = response.json()
+except requests.exceptions.RequestException as e:
+    print(f"Błąd podczas pobierania danych z API: {e}")
+    exit()
+
+# Wyciąganie unikalnych wartości @xsi.type
+print("Wyciąganie unikalnych wartości...")
+unique_xsi_types = set()
+
+def traverse(obj):
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            if key == "@xsi.type":
+                unique_xsi_types.add(value)
+            else:
+                traverse(value)
+    elif isinstance(obj, list):
+        for item in obj:
+            traverse(item)
+
+traverse(data)
+
+# Wyświetlenie wyników
+print(f"Znaleziono {len(unique_xsi_types)} unikalnych wartości:")
+for xsi_type in unique_xsi_types:
+    print(xsi_type)
+
+# Zapisanie wyników do pliku CSV
+output_file = "unique_xsi_types.csv"
+with open(output_file, mode="w", newline="") as file:
+    writer = csv.writer(file)
+    writer.writerow(["@xsi.type"])  # Nagłówek kolumny
+    for xsi_type in unique_xsi_types:
+        writer.writerow([xsi_type])
+
+print(f"Zapisano unikalne wartości do pliku {output_file}")
