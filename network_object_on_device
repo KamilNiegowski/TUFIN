@@ -33,7 +33,105 @@ def fetch_data_from_api(url, headers, auth):
 def extract_unique_xsi_types(data):
     """Wyszukaj unikalne wartości '@xsi.type' w danych JSON."""
     unique_types = set()
+import json
+import csv
+import warnings
+import requests
+from requests.auth import HTTPBasicAuth
 
+CONFIG_FILE = 'config.json'
+OUTPUT_FILE = "unique_xsi_types.csv"
+
+# Wyłączenie ostrzeżeń HTTPS
+warnings.filterwarnings("ignore")
+
+
+def load_config(file_path):
+    """Wczytaj konfigurację z pliku JSON."""
+    try:
+        with open(file_path, 'r') as config_file:
+            return json.load(config_file)
+    except FileNotFoundError:
+        print(f"Plik konfiguracyjny '{file_path}' nie został znaleziony.")
+        exit(1)
+    except json.JSONDecodeError:
+        print(f"Nieprawidłowy format JSON w pliku: '{file_path}'.")
+        exit(1)
+
+
+def fetch_data_from_api(url, headers, auth):
+    """Pobierz dane z API i zwróć wynik jako JSON."""
+    try:
+        response = requests.get(url, headers=headers, auth=auth, verify=False)
+        response.raise_for_status()
+        return response.json()
+    except requests.exceptions.RequestException as e:
+        print(f"Błąd podczas pobierania danych z API: {e}")
+        exit(1)
+    except ValueError:
+        print("Nie udało się zdekodować JSON.")
+        exit(1)
+
+
+def extract_unique_xsi_types(data):
+    """Wyszukaj unikalne wartości '@xsi.type' w danych JSON."""
+    unique_types = set()
+
+    def extract(obj):
+        if isinstance(obj, dict):
+            for key, value in obj.items():
+                if key == "@xsi.type":
+                    unique_types.add(value)
+                else:
+                    extract(value)
+        elif isinstance(obj, list):
+            for item in obj:
+                extract(item)
+
+    extract(data)
+    return unique_types
+
+
+def save_to_csv(file_path, header, data):
+    """Zapisz unikalne wartości do pliku CSV."""
+    with open(file_path, mode="w", newline="") as file:
+        writer = csv.writer(file)
+        writer.writerow(header)
+        for row in sorted(data):  # Posortowane wartości dla łatwiejszej analizy
+            writer.writerow([row])
+
+
+def main():
+    """Główna logika programu."""
+    config = load_config(CONFIG_FILE)
+
+    try:
+        username = config['tufin']['username']
+        password = config['tufin']['password']
+        base_url = config['tufin']['securetrack_test_s2-d-sv-prod-sms']
+    except KeyError as e:
+        print(f"Brakuje potrzebnego klucza w konfiguracji: {e}")
+        exit(1)
+
+    auth = HTTPBasicAuth(username, password)
+    headers = {'Accept': 'application/json'}
+
+    print("Pobieranie danych z API...")
+    data = fetch_data_from_api(f"{base_url}/network_objects", headers, auth)
+
+    print("Wyciąganie unikalnych wartości '@xsi.type'...")
+    unique_xsi_types_set = extract_unique_xsi_types(data)
+
+    print(f"Znaleziono {len(unique_xsi_types_set)} unikalnych wartości:")
+    for xsi_type in unique_xsi_types_set:
+        print(xsi_type)
+
+    save_to_csv(OUTPUT_FILE, ["@xsi.type"], unique_xsi_types_set)
+    print(f"Zapisano unikalne wartości do pliku: {OUTPUT_FILE}")
+
+
+if __name__ == "__main__":
+    main()
     def extract(obj):
         if isinstance(obj, dict):
             for key, value in obj.items():
