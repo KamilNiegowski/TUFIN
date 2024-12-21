@@ -4,50 +4,29 @@ import warnings
 import requests
 from requests.auth import HTTPBasicAuth
 
-# Stałe
-CONFIG_FILE = 'config.json'
-OUTPUT_FILE = "unique_xsi_types.csv"
-IGNORE_WARNINGS = "ignore"
+# Stałe definiujące kluczowe elementy programu
+CONFIG_FILE = 'config.json'  # Plik konfiguracyjny zawierający dane logowania i URL API
+OUTPUT_FILE = "unique_xsi_types.csv"  # Plik wyjściowy, do którego zapisane zostaną wyniki
+IGNORE_WARNINGS = "ignore"  # Wyłączenie ostrzeżeń HTTPS
 
-# Wyłączanie ostrzeżeń HTTPS (opcjonalne)
+# Wyłączanie ostrzeżeń związanych z HTTPS (opcjonalne, używane z verify=False w żądaniach)
 warnings.filterwarnings(IGNORE_WARNINGS)
 
 
 def load_config(file_path):
-    """Wczytaj konfigurację z pliku JSON."""
-    with open(file_path, 'r') as config_file:
-        return json.load(config_file)
+    """
+    Wczytaj konfigurację z pliku JSON.
 
+    Argumenty:
+        file_path (str): Ścieżka do pliku konfiguracyjnego.
 
-def fetch_data_from_api(url, headers, auth):
-    """Pobierz dane z API i zwróć wynik jako JSON."""
-    try:
-        response = requests.get(url, headers=headers, auth=auth, verify=False)
-        response.raise_for_status()
-        return response.json()
-    except requests.exceptions.RequestException as e:
-        print(f"Błąd podczas pobierania danych z API: {e}")
-        exit()
+    Zwraca:
+        dict: Słownik zawierający dane z pliku JSON.
 
-
-def extract_unique_xsi_types(data):
-    """Wyszukaj unikalne wartości '@xsi.type' w danych JSON."""
-    unique_types = set()
-import json
-import csv
-import warnings
-import requests
-from requests.auth import HTTPBasicAuth
-
-CONFIG_FILE = 'config.json'
-OUTPUT_FILE = "unique_xsi_types.csv"
-
-# Wyłączenie ostrzeżeń HTTPS
-warnings.filterwarnings("ignore")
-
-
-def load_config(file_path):
-    """Wczytaj konfigurację z pliku JSON."""
+    Wyjątki:
+        FileNotFoundError: W przypadku braku pliku konfiguracyjnego.
+        JSONDecodeError: W przypadku nieprawidłowego formatu pliku JSON.
+    """
     try:
         with open(file_path, 'r') as config_file:
             return json.load(config_file)
@@ -60,10 +39,24 @@ def load_config(file_path):
 
 
 def fetch_data_from_api(url, headers, auth):
-    """Pobierz dane z API i zwróć wynik jako JSON."""
+    """
+    Pobierz dane z API w formacie JSON.
+
+    Argumenty:
+        url (str): Adres URL API.
+        headers (dict): Nagłówki HTTP, np. 'Accept: application/json'.
+        auth (HTTPBasicAuth): Dane uwierzytelniające API (username, password).
+
+    Zwraca:
+        dict or list: Dane JSON pobrane z API.
+
+    Wyjątki:
+        requests.exceptions.RequestException: W przypadku problemów z połączeniem lub żądaniem.
+        ValueError: W przypadku problemów z dekodowaniem odpowiedzi jako JSON.
+    """
     try:
         response = requests.get(url, headers=headers, auth=auth, verify=False)
-        response.raise_for_status()
+        response.raise_for_status()  # Zgłoś wyjątek w przypadku błędów HTTP (np. 404, 500)
         return response.json()
     except requests.exceptions.RequestException as e:
         print(f"Błąd podczas pobierania danych z API: {e}")
@@ -74,38 +67,69 @@ def fetch_data_from_api(url, headers, auth):
 
 
 def extract_unique_xsi_types(data):
-    """Wyszukaj unikalne wartości '@xsi.type' w danych JSON."""
-    unique_types = set()
+    """
+    Wyciągnij z danych JSON unikalne wartości klucza '@xsi.type'.
+
+    Argumenty:
+        data (dict or list): Dane JSON do przeszukania.
+
+    Zwraca:
+        set: Zbiór unikalnych wartości '@xsi.type'.
+    """
+    unique_types = set()  # Zbiór na unikalne wartości
 
     def extract(obj):
-        if isinstance(obj, dict):
+        """
+        Funkcja rekurencyjna do przeszukiwania struktur JSON.
+
+        Argumenty:
+            obj (dict, list): Obiekt JSON (słownik lub lista).
+        """
+        if isinstance(obj, dict):  # Jeśli element jest słownikiem
             for key, value in obj.items():
-                if key == "@xsi.type":
-                    unique_types.add(value)
+                if key == "@xsi.type":  # Sprawdź, czy klucz to '@xsi.type'
+                    unique_types.add(value)  # Dodaj wartość do zbioru
                 else:
-                    extract(value)
-        elif isinstance(obj, list):
+                    extract(value)  # Rekurencyjnie przeszukuj wartość
+        elif isinstance(obj, list):  # Jeśli element jest listą
             for item in obj:
-                extract(item)
+                extract(item)  # Rekurencyjnie przeszukaj każdy element
 
     extract(data)
     return unique_types
 
 
 def save_to_csv(file_path, header, data):
-    """Zapisz unikalne wartości do pliku CSV."""
+    """
+    Zapisz unikalne wartości do pliku CSV.
+
+    Argumenty:
+        file_path (str): Ścieżka do pliku wyjściowego CSV.
+        header (list): Nagłówki kolumn.
+        data (set): Dane do zapisania (zbiór unikalnych wartości).
+    """
     with open(file_path, mode="w", newline="") as file:
         writer = csv.writer(file)
-        writer.writerow(header)
-        for row in sorted(data):  # Posortowane wartości dla łatwiejszej analizy
+        writer.writerow(header)  # Zapisz nagłówek kolumny
+        for row in sorted(data):  # Posortowane wartości dla czytelności
             writer.writerow([row])
 
 
 def main():
-    """Główna logika programu."""
+    """
+    Główna logika programu.
+
+    Kroki:
+        1. Wczytaj konfigurację z pliku JSON.
+        2. Pobierz dane z API przy użyciu danych logowania.
+        3. Wyciągnij unikalne wartości '@xsi.type' z danych.
+        4. Zapisz wyniki do pliku CSV.
+    """
+    # Wczytanie konfiguracji
     config = load_config(CONFIG_FILE)
 
     try:
+        # Pobranie danych logowania i konfiguracji API
         username = config['tufin']['username']
         password = config['tufin']['password']
         base_url = config['tufin']['securetrack_test_s2-d-sv-prod-sms']
@@ -113,72 +137,28 @@ def main():
         print(f"Brakuje potrzebnego klucza w konfiguracji: {e}")
         exit(1)
 
+    # Uwierzytelnianie HTTP Basic
     auth = HTTPBasicAuth(username, password)
-    headers = {'Accept': 'application/json'}
+    headers = {'Accept': 'application/json'}  # Nagłówki API
 
+    # Pobieranie danych z API
     print("Pobieranie danych z API...")
     data = fetch_data_from_api(f"{base_url}/network_objects", headers, auth)
 
+    # Wyciąganie unikalnych wartości '@xsi.type'
     print("Wyciąganie unikalnych wartości '@xsi.type'...")
     unique_xsi_types_set = extract_unique_xsi_types(data)
 
+    # Wyświetlenie wyników w terminalu
     print(f"Znaleziono {len(unique_xsi_types_set)} unikalnych wartości:")
     for xsi_type in unique_xsi_types_set:
         print(xsi_type)
 
+    # Zapisanie wyników do pliku CSV
     save_to_csv(OUTPUT_FILE, ["@xsi.type"], unique_xsi_types_set)
     print(f"Zapisano unikalne wartości do pliku: {OUTPUT_FILE}")
 
 
+# Wykonanie programu, jeśli uruchamiany jako główny plik
 if __name__ == "__main__":
     main()
-    def extract(obj):
-        if isinstance(obj, dict):
-            for key, value in obj.items():
-                if key == "@xsi.type":
-                    unique_types.add(value)
-                else:
-                    extract(value)
-        elif isinstance(obj, list):
-            for item in obj:
-                extract(item)
-
-    extract(data)
-    return unique_types
-
-
-def save_to_csv(file_path, header, data):
-    """Zapisz unikalne wartości do pliku CSV."""
-    with open(file_path, mode="w", newline="") as file:
-        writer = csv.writer(file)
-        writer.writerow(header)  # Nagłówek kolumny
-        for row in data:
-            writer.writerow([row])
-
-
-# Wczytywanie konfiguracji
-config = load_config(CONFIG_FILE)
-
-# Konfiguracja API
-username = config['tufin']['username']
-password = config['tufin']['password']
-base_url = config['tufin']['securetrack_test_s2-d-sv-prod-sms']
-auth = HTTPBasicAuth(username, password)
-headers = {'Accept': 'application/json'}
-
-# Pobranie danych z API
-print("Pobieranie danych z API...")
-data = fetch_data_from_api(f"{base_url}/network_objects", headers, auth)
-
-# Wyciąganie unikalnych wartości @xsi.type
-print("Wyciąganie unikalnych wartości '@xsi.type'...")
-unique_xsi_types_set = extract_unique_xsi_types(data)
-
-# Wyświetlanie wyników
-print(f"Znaleziono {len(unique_xsi_types_set)} unikalnych wartości:")
-for xsi_type in unique_xsi_types_set:
-    print(xsi_type)
-
-# Zapisanie wyników do pliku CSV
-save_to_csv(OUTPUT_FILE, ["@xsi.type"], unique_xsi_types_set)
-print(f"Zapisano unikalne wartości do pliku: {OUTPUT_FILE}")
