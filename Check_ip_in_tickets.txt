@@ -47,12 +47,12 @@ def extract_ip_addresses(access_request, key):
         return []
 
 start = 1830
-all_tickets = []  # Lista ticketów zamkniętych
 tickets_with_ip = []
 
 while True:
-    print(f"Pobieranie ticketów od start: {start}")
-    response = requests.get(
+print(f"Pobieranie ticketów od start: {start}")
+time.sleep(0.2)
+response = requests.get(
         url=f'{base_url}/tickets?start={start}&limit={max_tickets_per_request}&status=Ticked Closed',
         auth=HTTPBasicAuth(username, password),
         headers=headers,
@@ -72,7 +72,80 @@ while True:
 
     # Dodajemy do all_tickets tylko zamknięte tickety
     closed_tickets = [t for t in tickets_list if t.get('status') == "Ticket Closed"]
-    all_tickets.extend(closed_tickets)
+for ticket in closed_tickets:
+    ticket_id = ticket['id']
+    close_date = ticket.get('close_date', 'Brak daty zamknięcia')
+
+    try:
+        detail_response = requests.get(
+            url=f'{base_url}/tickets/{ticket_id}',
+            auth=HTTPBasicAuth(username, password),
+            headers=headers,
+            verify=False
+        )
+        if detail_response.status_code != 200:
+            print(f"Błąd pobierania szczegółów ticketu {ticket_id}: {detail_response.status_code}")
+            continue
+
+        ticket_details = detail_response.json()
+    except ValueError as e:
+        print(f"Błąd parsowania JSON dla ticketu {ticket_id}: {e}")
+        with open("error_ticket_log.json", "a") as error_log:
+            json.dump({"ticket_id": ticket_id, "error": str(e)}, error_log)
+        continue
+
+    detailed_ticket = ticket_details.get('ticket', {})
+    if not detailed_ticket:
+        continue
+
+    steps = detailed_ticket.get('steps', {}).get('step', [])
+    if isinstance(steps, dict):
+        steps = [steps]
+    step_with_done_task = None
+    done_task = None
+    for step in steps:
+        tasks = step.get('tasks', {}).get('task', [])
+        if isinstance(tasks, dict):
+            tasks = [tasks]
+        for task in tasks:
+            if task.get('status', '') == 'DONE':
+                step_with_done_task = step
+                done_task = task
+                break
+        if step_with_done_task:
+            break
+    if not step_with_done_task or not done_task:
+        continue
+    fields = done_task.get('fields', {}).get('field', [])
+    if isinstance(fields, dict):
+        fields = [fields]
+    found_ip = False
+    for field in fields:
+        if field.get('@xsi.type') == 'multi_access_request':
+            access_request = field.get('access_request', {})
+            if isinstance(access_request, dict):
+                access_request = [access_request]
+            for req in access_request:
+                if isinstance(req, dict):
+                    sources = extract_ip_addresses(req, 'sources')
+                    destinations = extract_ip_addresses(req, 'destinations')
+                    action_val = req.get('action', 'Brak informacji o akcji')
+                    connection_status = req.get('status', 'Brak informacji o statusie')
+                    if ip_to_check in sources:
+                        found_in = "sources"
+                        found_ip = True
+                    elif ip_to_check in destinations:
+                        found_in = "destinations"
+                        found_ip = True
+                    else:
+                        found_ip = False
+                    if found_ip:
+                        tickets_with_ip.append((ticket_id, close_date, found_in, action_val, connection_status))
+                        break
+            if found_ip:
+                break
+    if found_ip:
+        continue
 
     if len(tickets_list) < max_tickets_per_request:
         print("Osiągnięto koniec listy ticketów.")
@@ -98,7 +171,11 @@ for ticket in all_tickets:
             continue
 
         ticket_details = detail_response.json()
-    except ValueError as e:
+except ValueError as e:
+    print(f"Błąd parsowania JSON dla ticketu {ticket_id}: {e}")
+    with open("error_ticket_log.json", "a") as error_log:
+        json.dump({"ticket_id": ticket_id, "error": str(e)}, error_log)
+    continue
         print(f"Błąd parsowania JSON dla ticketu {ticket_id}: {e}")
         continue
 
@@ -168,7 +245,7 @@ for ticket in all_tickets:
     if found_ip:
         continue
 
-tickets_with_ip = list(set(tickets_with_ip))
+tickets_with_ip = list({tuple(ticket) for ticket in tickets_with_ip})
 
 if tickets_with_ip:
     print(f"\nAdres IP {ip_to_check} znaleziono w następujących ticketach:")
