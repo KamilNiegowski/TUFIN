@@ -1,255 +1,173 @@
 import json
-import requests
-from requests.auth import HTTPBasicAuth
+import re
+import time
 import warnings
 
-with open('config.json', 'r') as config_file:
+import requests
+from requests.auth import HTTPBasicAuth
+
+# Constants
+CONFIG_PATH = "config.json"
+IP_REGEX = r"^(?:[0-9]{1,3}\.){3}[0-9]{1,3}$"
+MAX_TICKETS_PER_REQUEST = 100
+HEADERS = {'Accept': 'application/json'}
+STATUS_DONE = "DONE"
+TICKET_CLOSED_STATUS = "Ticket Closed"
+
+# Load configuration
+with open(CONFIG_PATH, 'r') as config_file:
     config = json.load(config_file)
 
-ticket_id = None
-fields = []
-warnings.filterwarnings("ignore")
+USERNAME = config['tufin']['username']
+PASSWORD = config['tufin']['password']
+BASE_URL = config['tufin']['change_test']
 
-username = config['tufin']['username']
-password = config['tufin']['password']
-base_url = config['tufin']['change_test']
-ip_to_check = input("Wprowadź adres IP do sprawdzenia: ")
+# Suppress warnings
+warnings.filterwarnings("ignore", category=UserWarning)
 
-headers = {'Accept': 'application/json'}
-max_tickets_per_request = 100
 
-def extract_ip_addresses(access_request, key):
+def get_ip_addresses(access_request, key):
+    """Extract IP addresses from a source or destination key."""
     key_suffix = "source" if key == "sources" else "destination"
-
     if isinstance(access_request, list):
-        ip_addresses = []
-        for req in access_request:
-            if isinstance(req, dict):
-                entries = req.get(key, {}).get(key_suffix, [])
-                if isinstance(entries, dict):
-                    entries = [entries]
-                ip_addresses.extend([
-                    entry.get("ip_address")
-                    for entry in entries
-                    if isinstance(entry, dict) and "ip_address" in entry
-                ])
-        return ip_addresses
-    elif isinstance(access_request, dict):
-        entries = access_request.get(key, {}).get(key_suffix, [])
-        if isinstance(entries, dict):
-            entries = [entries]
         return [
             entry.get("ip_address")
-            for entry in entries
+            for req in access_request
+            if isinstance(req, dict)
+            for entry in req.get(key, {}).get(key_suffix, [])
             if isinstance(entry, dict) and "ip_address" in entry
         ]
-    else:
-        return []
+    elif isinstance(access_request, dict):
+        return [
+            entry.get("ip_address")
+            for entry in access_request.get(key, {}).get(key_suffix, [])
+            if isinstance(entry, dict) and "ip_address" in entry
+        ]
+    return []
 
-start = 1830
-tickets_with_ip = []
 
-while True:
-print(f"Pobieranie ticketów od start: {start}")
-time.sleep(0.2)
-response = requests.get(
-        url=f'{base_url}/tickets?start={start}&limit={max_tickets_per_request}&status=Ticked Closed',
-        auth=HTTPBasicAuth(username, password),
-        headers=headers,
+def fetch_tickets_from_start(start):
+    """Fetch tickets from the API based on the start index."""
+    response = requests.get(
+        url=f"{BASE_URL}/tickets?start={start}&limit={MAX_TICKETS_PER_REQUEST}&status=Ticked Closed",
+        auth=HTTPBasicAuth(USERNAME, PASSWORD),
+        headers=HEADERS,
         verify=False
     )
-
     if response.status_code != 200:
         print(f"Błąd pobierania ticketów: {response.status_code}")
-        break
+        return None
+    return response.json().get('tickets', {}).get('ticket', [])
 
-    tickets_response = response.json()
-    tickets_list = tickets_response.get('tickets', {}).get('ticket', [])
 
-    if not tickets_list:
-        print("Nie znaleziono więcej ticketów. Kończę paginację.")
-        break
-
-    # Dodajemy do all_tickets tylko zamknięte tickety
-    closed_tickets = [t for t in tickets_list if t.get('status') == "Ticket Closed"]
-for ticket in closed_tickets:
-    ticket_id = ticket['id']
-    close_date = ticket.get('close_date', 'Brak daty zamknięcia')
-
+def fetch_ticket_details(ticket_id):
+    """Fetch ticket details using ticket ID."""
     try:
-        detail_response = requests.get(
-            url=f'{base_url}/tickets/{ticket_id}',
-            auth=HTTPBasicAuth(username, password),
-            headers=headers,
+        response = requests.get(
+            url=f"{BASE_URL}/tickets/{ticket_id}",
+            auth=HTTPBasicAuth(USERNAME, PASSWORD),
+            headers=HEADERS,
             verify=False
         )
-        if detail_response.status_code != 200:
-            print(f"Błąd pobierania szczegółów ticketu {ticket_id}: {detail_response.status_code}")
-            continue
-
-        ticket_details = detail_response.json()
+        if response.status_code == 200:
+            return response.json().get('ticket', {})
+        else:
+            print(f"Błąd pobierania szczegółów ticketu {ticket_id}: {response.status_code}")
     except ValueError as e:
-        print(f"Błąd parsowania JSON dla ticketu {ticket_id}: {e}")
-        with open("error_ticket_log.json", "a") as error_log:
-            json.dump({"ticket_id": ticket_id, "error": str(e)}, error_log)
-        continue
+        log_error(ticket_id, e)
+    return None
 
-    detailed_ticket = ticket_details.get('ticket', {})
-    if not detailed_ticket:
-        continue
 
-    steps = detailed_ticket.get('steps', {}).get('step', [])
-    if isinstance(steps, dict):
-        steps = [steps]
-    step_with_done_task = None
-    done_task = None
-    for step in steps:
-        tasks = step.get('tasks', {}).get('task', [])
-        if isinstance(tasks, dict):
-            tasks = [tasks]
-        for task in tasks:
-            if task.get('status', '') == 'DONE':
-                step_with_done_task = step
-                done_task = task
-                break
-        if step_with_done_task:
-            break
-    if not step_with_done_task or not done_task:
-        continue
-    fields = done_task.get('fields', {}).get('field', [])
-    if isinstance(fields, dict):
-        fields = [fields]
-    found_ip = False
-    for field in fields:
-        if field.get('@xsi.type') == 'multi_access_request':
-            access_request = field.get('access_request', {})
-            if isinstance(access_request, dict):
-                access_request = [access_request]
-            for req in access_request:
-                if isinstance(req, dict):
-                    sources = extract_ip_addresses(req, 'sources')
-                    destinations = extract_ip_addresses(req, 'destinations')
-                    action_val = req.get('action', 'Brak informacji o akcji')
-                    connection_status = req.get('status', 'Brak informacji o statusie')
-                    if ip_to_check in sources:
-                        found_in = "sources"
-                        found_ip = True
-                    elif ip_to_check in destinations:
-                        found_in = "destinations"
-                        found_ip = True
-                    else:
-                        found_ip = False
-                    if found_ip:
-                        tickets_with_ip.append((ticket_id, close_date, found_in, action_val, connection_status))
-                        break
-            if found_ip:
-                break
-    if found_ip:
-        continue
-
-    if len(tickets_list) < max_tickets_per_request:
-        print("Osiągnięto koniec listy ticketów.")
-        break
-
-    start += max_tickets_per_request
-
-print(f"Znaleziono {len(all_tickets)} zamkniętych ticketów.")
-
-for ticket in all_tickets:
-    ticket_id = ticket['id']
-    close_date = ticket.get('close_date', 'Brak daty zamknięcia')
-
-    try:
-        detail_response = requests.get(
-            url=f'{base_url}/tickets/{ticket_id}',
-            auth=HTTPBasicAuth(username, password),
-            headers=headers,
-            verify=False
-        )
-        if detail_response.status_code != 200:
-            print(f"Błąd pobierania szczegółów ticketu {ticket_id}: {detail_response.status_code}")
-            continue
-
-        ticket_details = detail_response.json()
-except ValueError as e:
-    print(f"Błąd parsowania JSON dla ticketu {ticket_id}: {e}")
+def log_error(ticket_id, error):
+    """Log errors to a file."""
     with open("error_ticket_log.json", "a") as error_log:
-        json.dump({"ticket_id": ticket_id, "error": str(e)}, error_log)
-    continue
-        print(f"Błąd parsowania JSON dla ticketu {ticket_id}: {e}")
-        continue
+        json.dump({"ticket_id": ticket_id, "error": str(error)}, error_log)
+        error_log.write("\n")
 
-    detailed_ticket = ticket_details.get('ticket', {})
-    if not detailed_ticket:
-        continue
 
-    steps = detailed_ticket.get('steps', {}).get('step', [])
-    if isinstance(steps, dict):
-        steps = [steps]
+def is_valid_ip(ip_address):
+    """Validate an IP address."""
+    return re.match(IP_REGEX, ip_address) is not None
 
-    step_with_done_task = None
-    done_task = None
 
-    for step in steps:
-        tasks = step.get('tasks', {}).get('task', [])
-        if isinstance(tasks, dict):
-            tasks = [tasks]
-
-        for task in tasks:
-            if task.get('status', '') == 'DONE':
-                step_with_done_task = step
-                done_task = task
-                break
-        if step_with_done_task:
-            break
-
-    if not step_with_done_task or not done_task:
-        continue
-
-    fields = done_task.get('fields', {}).get('field', [])
+def process_fields(fields, ip_address):
+    """Process fields to find matching IP address."""
     if isinstance(fields, dict):
         fields = [fields]
-
-    found_ip = False
-
     for field in fields:
         if field.get('@xsi.type') == 'multi_access_request':
             access_request = field.get('access_request', {})
-
             if isinstance(access_request, dict):
                 access_request = [access_request]
+            for request in access_request:
+                sources = get_ip_addresses(request, 'sources')
+                destinations = get_ip_addresses(request, 'destinations')
+                if ip_address in sources:
+                    return "sources"
+                elif ip_address in destinations:
+                    return "destinations"
+    return None
 
-            for req in access_request:
-                if isinstance(req, dict):
-                    sources = extract_ip_addresses(req, 'sources')
-                    destinations = extract_ip_addresses(req, 'destinations')
-                    action_val = req.get('action', 'Brak informacji o akcji')
-                    connection_status = req.get('status', 'Brak informacji o statusie')
 
-                    if ip_to_check in sources:
-                        found_in = "sources"
-                        found_ip = True
-                    elif ip_to_check in destinations:
-                        found_in = "destinations"
-                        found_ip = True
-                    else:
-                        found_ip = False
+def main():
+    """Main execution flow."""
+    tickets_with_ip = []
 
-                    if found_ip:
-                        tickets_with_ip.append((ticket_id, close_date, found_in, action_val, connection_status))
-                        break
+    # Prompt user for a valid IP address
+    while True:
+        ip_address_to_check = input("Wprowadź adres IP do sprawdzenia: ")
+        if is_valid_ip(ip_address_to_check):
+            break
+        print("Nieprawidłowy adres IP. Spróbuj ponownie.")
 
-            if found_ip:
-                break
+    # Paginate through tickets
+    start = 0
+    while True:
+        print(f"Pobieranie ticketów od start: {start}")
+        time.sleep(0.2)
+        tickets = fetch_tickets_from_start(start)
+        if not tickets:
+            print("Nie znaleziono więcej ticketów. Kończę paginację.")
+            break
 
-    if found_ip:
-        continue
+        for ticket in tickets:
+            if ticket.get('status') != TICKET_CLOSED_STATUS:
+                continue
 
-tickets_with_ip = list({tuple(ticket) for ticket in tickets_with_ip})
+            ticket_id = ticket.get('id', 'Brak ID')
+            close_date = ticket.get('close_date', 'Brak daty zamknięcia')
+            ticket_details = fetch_ticket_details(ticket_id)
 
-if tickets_with_ip:
-    print(f"\nAdres IP {ip_to_check} znaleziono w następujących ticketach:")
-    for t_id, c_date, location, action_val, conn_status in tickets_with_ip:
-        print(f" - Ticket ID: {t_id}, Data zamknięcia: {c_date}, Znaleziono w: {location}, Action: {action_val}, Connection Status: {conn_status}")
-else:
-    print(f"\nAdres IP {ip_to_check} nie został znaleziony w żadnym tickecie.")
+            if not ticket_details:
+                continue
+
+            steps = ticket_details.get('steps', {}).get('step', [])
+            if isinstance(steps, dict):
+                steps = [steps]
+
+            found_ip = False
+            for step in steps:
+                tasks = step.get('tasks', {}).get('task', [])
+                if isinstance(tasks, dict):
+                    tasks = [tasks]
+                for task in tasks:
+                    if task.get('status') == STATUS_DONE:
+                        fields = task.get('fields', {}).get('field', [])
+                        found_in = process_fields(fields, ip_address_to_check)
+                        if found_in:
+                            action = task.get('fields', {}).get('action', 'Brak informacji o akcji')
+                            tickets_with_ip.append((ticket_id, close_date, found_in, action))
+                            found_ip = True
+                            break
+                if found_ip:
+                    break
+        start += MAX_TICKETS_PER_REQUEST
+
+    # Print results
+    print(f"Znaleziono {len(tickets_with_ip)} zamkniętych ticketów zawierających IP {ip_address_to_check}.")
+    for ticket in tickets_with_ip:
+        print(ticket)
+
+
+if __name__ == "__main__":
+    main()
