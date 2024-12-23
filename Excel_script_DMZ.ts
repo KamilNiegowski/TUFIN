@@ -1,115 +1,99 @@
 /**
- * Główna funkcja przetwarzająca dane z arkusza Excel o nazwie "ACTUAL RULE"
+ * Główna funkcja przetwarzająca dane z arkusza Excel "ACTUAL RULE"
  * oraz zapisująca je w arkuszach "Servers", "Services" i "Connections".
  *
  * @param workbook - Obiekt skoroszytu ExcelScript.Workbook.
  */
 function main(workbook: ExcelScript.Workbook) {
-    // Pobranie aktualnego arkusza "ACTUAL RULE".
     const sheetActualRule = workbook.getWorksheet("ACTUAL RULE");
+    const sheetServers = getOrAddWorksheet(workbook, "Servers");
+    const sheetServices = getOrAddWorksheet(workbook, "Services");
+    const sheetConnections = getOrAddWorksheet(workbook, "Connections");
 
-    // Sprawdzenie istnienia arkusza "Servers" lub jego utworzenie.
-    const sheetServers = workbook.getWorksheet("Servers") || workbook.addWorksheet("Servers");
+    // Dodaj walidację struktury danych
+    if (!sheetActualRule) {
+        throw new Error('Arkusz "ACTUAL RULE" nie istnieje.');
+    }
 
-    // Sprawdzenie istnienia arkusza "Services" lub jego utworzenie.
-    const sheetServices = workbook.getWorksheet("Services") || workbook.addWorksheet("Services");
+    const actualRuleData = sheetActualRule.getUsedRange()?.getValues();
+    // Sprawdzenie, czy dane faktycznie istnieją
+    if (!actualRuleData || actualRuleData.length < 2) {
+        throw new Error('Brak danych w arkuszu "ACTUAL RULE".');
+    }
 
-    // Sprawdzenie istnienia arkusza "Connections" lub jego utworzenie.
-    const sheetConnections = workbook.getWorksheet("Connections") || workbook.addWorksheet("Connections");
-
-    // Pobranie danych z arkusza "ACTUAL RULE".
-    const actualRuleData = sheetActualRule.getUsedRange().getValues();
-
-    // Przetworzenie danych z arkusza do unikalnych serwerów, usług i połączeń.
     const {uniqueServers, uniqueServices, connectionsData} = processActualRuleData(actualRuleData);
 
-    // Wypełnienie arkusza "Servers" danymi o serwerach.
-    populateSheetWithData(sheetServers, ["ID", "name", "details", "line"], formatServersData(uniqueServers));
+    populateSheetWithData(sheetServers, ["ID", "Name", "Details", "Line"], formatServersData(uniqueServers));
 
-    // Ustawienie kolejnych wierszy i ID dla usług.
-    const startRowForServices = 237;
-    const initialServiceID = 16392;
-    const servicesData = Array.from(uniqueServices).map((service, index) => [initialServiceID + index, service]);
+    const START_ROW_FOR_SERVICES = 237;
+    const INITIAL_SERVICE_ID = 16392;
+    const servicesData = Array.from(uniqueServices).map((service, index) => [INITIAL_SERVICE_ID + index, service]);
+    populateSheetWithData(sheetServices, ["ID", "Name"], servicesData, START_ROW_FOR_SERVICES);
 
-    // Wypełnienie arkusza "Services" danymi o usługach.
-    populateSheetWithData(sheetServices, ["ID", "name"], servicesData, startRowForServices);
-
-    // Wypełnienie arkusza "Connections" danymi o połączeniach.
-    populateSheetWithData(sheetConnections, ["ID", "source IDs", "destination IDs", "service IDs", "line"], connectionsData);
+    populateSheetWithData(sheetConnections, ["ID", "Source IDs", "Destination IDs", "Service IDs", "Line"], connectionsData);
 }
 
 /**
- * Funkcja analizuje dane z arkusza "ACTUAL RULE" i tworzy zestawy unikalnych serwerów i usług.
+ * Pobiera istniejący arkusz Excel lub tworzy nowy, jeśli nie ma takiego.
+ *
+ * @param workbook - Obiekt skoroszytu ExcelScript.Workbook.
+ * @param sheetName - Nazwa arkusza.
+ * @returns Obiekt arkusza Excel.
+ */
+function getOrAddWorksheet(workbook: ExcelScript.Workbook, sheetName: string): ExcelScript.Worksheet {
+    try {
+        return workbook.getWorksheet(sheetName) || workbook.addWorksheet(sheetName);
+    } catch (error) {
+        throw new Error(`Nie udało się utworzyć lub pobrać arkusza: ${sheetName}. Szczegóły: ${error.message}`);
+    }
+}
+
+/**
+ * Przetwarza dane z arkusza "ACTUAL RULE".
  *
  * @param actualRuleData - Tablica danych z arkusza "ACTUAL RULE".
- * @returns Obiekt zawierający:
- *          - uniqueServers: Mapa adresów IP do linii, w których występują.
- *          - uniqueServices: Zbiór unikalnych usług.
- *          - connectionsData: Tablica danych o połączeniach (pusta w tej wersji kodu).
+ * @returns Unikalne serwery, usługi oraz dane połączeń.
  */
 function processActualRuleData(actualRuleData: (string | number)[][]) {
     const uniqueServers = new Map<string, Set<string>>();
     const uniqueServices = new Set<string>();
     const connectionsData: (string | number)[][] = [];
 
-    // Pętla po wszystkich wierszach danych (z pominięciem nagłówka).
     for (let i = 1; i < actualRuleData.length; i++) {
-        const [sourceIPCell, destinationIPCell, serviceCell, line] = actualRuleData[i];
+        const [sourceIPCell, destinationIPCell, serviceCell, lineNumber] = actualRuleData[i];
 
-        // Rozdzielenie źródeł, celów i usług w razie wielu wartości w jednej komórce.
-        const sourceIPs = (sourceIPCell as string).split("\n");
-        const destinationIPs = (destinationIPCell as string).split("\n");
-        const services = (serviceCell as string).split("\n");
+        if (typeof sourceIPCell !== 'string' || typeof destinationIPCell !== 'string' || typeof serviceCell !== 'string') {
+            continue; // Pomijamy nieprawidłowe wiersze
+        }
 
-        // Dodanie adresów IP do unikalnych serwerów.
-        sourceIPs.forEach(ip => addLineToServerMap(uniqueServers, ip, line as string));
-        destinationIPs.forEach(ip => addLineToServerMap(uniqueServers, ip, line as string));
+        const sourceIPs = sourceIPCell.split("\n");
+        const destinationIPs = destinationIPCell.split("\n");
+        const services = serviceCell.split("\n");
 
-        // Dodanie usług do zbioru unikalnych usług.
+        sourceIPs.forEach(ip => addLineToServerMap(uniqueServers, ip, lineNumber as string));
+        destinationIPs.forEach(ip => addLineToServerMap(uniqueServers, ip, lineNumber as string));
         services.forEach(service => uniqueServices.add(service));
+
+        // Dodanie danych do connectionsData
+        for (const sourceIP of sourceIPs) {
+            for (const destinationIP of destinationIPs) {
+                for (const service of services) {
+                    connectionsData.push([generateUniqueId(), sourceIP, destinationIP, service, lineNumber]);
+                }
+            }
+        }
     }
 
     return {uniqueServers, uniqueServices, connectionsData};
 }
 
 /**
- * Dodaje linię powiązaną z adresem IP do mapy serwerów.
+ * Wypełnia arkusz Excel danymi, ustawiając nagłówki i wartości.
  *
- * @param serverMap - Mapa adresów IP i linii, w których występują.
- * @param ip - Adres IP serwera.
- * @param line - Numer linii, w której adres występuje.
- */
-function addLineToServerMap(serverMap: Map<string, Set<string>>, ip: string, line: string) {
-    if (!serverMap.has(ip)) {
-        serverMap.set(ip, new Set());
-    }
-    serverMap.get(ip)?.add(line);
-}
-
-/**
- * Formatuje dane serwerów do tabelarycznej struktury gotowej do zapisania w arkuszu Excel.
- *
- * @param uniqueServers - Mapa unikalnych serwerów i numerów linii, w których występują.
- * @returns Tablica wierszy do zapisania (z kolumnami: ID, adres IP, szczegóły, linia).
- */
-function formatServersData(uniqueServers: Map<string, Set<string>>): (string | number)[][] {
-    const serversData: (string | number)[][] = [];
-    uniqueServers.forEach((lines, ip) => {
-        const details = formatIPDetails(ip);
-        lines.forEach(line => {
-            serversData.push([serversData.length + 1, ip, details, line]);
-        });
-    });
-    return serversData;
-}
-
-/**
- * Wypełnia arkusz Excel danymi, ustawiając nagłówki i wartości w odpowiednich komórkach.
- *
- * @param sheet - Arkusz Excel, w którym zostaną zapisane dane.
- * @param headers - Nagłówki kolumn tabeli.
- * @param data - Tablica wierszy danych do zapisania.
- * @param startRow - Opcjonalny numer wiersza początkowego (domyślnie 1).
+ * @param sheet - Arkusz Excel do wypełnienia.
+ * @param headers - Nagłówki kolumn.
+ * @param data - Dane do zapisania.
+ * @param startRow - Początkowy numer wiersza (domyślnie 1).
  */
 function populateSheetWithData(
     sheet: ExcelScript.Worksheet,
@@ -117,60 +101,48 @@ function populateSheetWithData(
     data: (string | number)[][],
     startRow: number = 1
 ): void {
+    const endColumn = getExcelColumnName(headers.length);
     if (startRow === 1) {
-        sheet.getRange("A1:" + String.fromCharCode(64 + headers.length) + "1").setValues([headers]);
+        sheet.getRange(`A1:${endColumn}1`).setValues([headers]);
     }
-    sheet.getRange(`A${startRow}:` +
-        `${String.fromCharCode(64 + headers.length)}${startRow + data.length - 1}`)
-        .setValues(data);
+    const endRow = startRow + data.length - 1;
+    sheet.getRange(`A${startRow}:${endColumn}${endRow}`).setValues(data);
 }
 
 /**
- * Formatuje szczegóły dla podanego adresu IP.
+ * Wylicza nazwę kolumny w Excelu (np. A, AA) na podstawie indeksu.
  *
- * @param ip - Adres IP.
- * @returns Sformatowany adres IP lub szczegóły (np. przekształcenie `net_` na `net/`).
+ * @param index - Indeks kolumny (1 dla "A", 27 dla "AA").
+ * @returns Nazwa kolumny.
  */
-function formatIPDetails(ip: string): string {
-    if (ip.startsWith("net_")) {
-        return ip.slice(4).replace(/_/g, "/");
-    } else if (isIPAddress(ip)) {
-        return ip;
+function getExcelColumnName(index: number): string {
+    let columnName = '';
+    while (index > 0) {
+        const remainder = (index - 1) % 26;
+        columnName = String.fromCharCode(65 + remainder) + columnName;
+        index = Math.floor((index - 1) / 26);
     }
-    return ip;
+    return columnName;
 }
 
 /**
- * Sprawdza, czy podana wartość jest poprawnym adresem IP.
+ * Dodaje linię powiązaną z adresem IP do mapy serwerów.
  *
- * @param ip - Ciąg znaków do sprawdzenia.
- * @returns `true` jeśli jest to poprawny adres IP, w przeciwnym razie `false`.
+ * @param serverMap - Mapa adresów IP i powiązanych linii.
+ * @param ip - Adres IP serwera.
+ * @param lineNumber - Numer linii.
  */
-function isIPAddress(ip: string): boolean {
-    const ipPattern = /^(\d{1,3}\.){3}\d{1,3}$/;
-    return ipPattern.test(ip);
+function addLineToServerMap(serverMap: Map<string, Set<string>>, ip: string, lineNumber: string) {
+    if (!serverMap.has(ip)) {
+        serverMap.set(ip, new Set());
+    }
+    serverMap.get(ip)?.add(lineNumber);
 }
 
 /**
- * Znajduje ID odpowiadające konkretnemu adresowi IP na podstawie danych serwerów.
- *
- * @param ip - Adres IP do wyszukania.
- * @param serversData - Tablica danych serwerów.
- * @returns ID serwera lub 0, jeśli nie znaleziono.
+ * Generuje unikalne ID dla połączenia.
+ * @returns Unikalny identyfikator.
  */
-function findIPID(ip: string, serversData: (string | number)[][]): number {
-    const row = serversData.find(server => server[1] === ip);
-    return row ? (row[0] as number) : 0;
-}
-
-/**
- * Znajduje ID odpowiadające konkretnej usłudze na podstawie danych usług.
- *
- * @param service - Nazwa usługi do wyszukania.
- * @param servicesData - Tablica danych usług.
- * @returns ID usługi lub 0, jeśli nie znaleziono.
- */
-function findServiceID(service: string, servicesData: (string | number)[][]): number {
-    const row = servicesData.find(srv => srv[1] === service);
-    return row ? (row[0] as number) : 0;
+function generateUniqueId(): string {
+    return `${Date.now()}_${Math.random().toString(36).substring(2, 10)}`;
 }
