@@ -66,17 +66,17 @@ def fetch_data_from_api(url, headers, auth):
         exit(1)
 
 
-def extract_unique_xsi_types(data):
+def extract_unique_xsi_types_with_examples(data):
     """
-    Wyciągnij z danych JSON unikalne wartości klucza '@xsi.type'.
+    Wyciągnij z danych JSON unikalne wartości klucza '@xsi.type' wraz z maksymalnie 5 przykładami.
 
     Argumenty:
         data (dict or list): Dane JSON do przeszukania.
 
     Zwraca:
-        set: Zbiór unikalnych wartości '@xsi.type'.
+        dict: Słownik, gdzie kluczami są unikalne '@xsi.type', a wartościami listy przykładów.
     """
-    unique_types = set()  # Zbiór na unikalne wartości
+    types_with_examples = {}  # Słownik na unikalne typy i ich przykłady
 
     def extract(obj):
         """
@@ -88,7 +88,10 @@ def extract_unique_xsi_types(data):
         if isinstance(obj, dict):  # Jeśli element jest słownikiem
             for key, value in obj.items():
                 if key == "@xsi.type":  # Sprawdź, czy klucz to '@xsi.type'
-                    unique_types.add(value)  # Dodaj wartość do zbioru
+                    if value not in types_with_examples:
+                        types_with_examples[value] = []
+                    if len(types_with_examples[value]) < 5:
+                        types_with_examples[value].append(json.dumps(obj))
                 else:
                     extract(value)  # Rekurencyjnie przeszukuj wartość
         elif isinstance(obj, list):  # Jeśli element jest listą
@@ -96,23 +99,24 @@ def extract_unique_xsi_types(data):
                 extract(item)  # Rekurencyjnie przeszukaj każdy element
 
     extract(data)
-    return unique_types
+    return types_with_examples
 
 
-def save_to_csv(file_path, header, data):
+def save_to_csv_with_examples(file_path, header, data):
     """
-    Zapisz unikalne wartości do pliku CSV.
+    Zapisz unikalne wartości i przykłady do pliku CSV.
 
     Argumenty:
         file_path (str): Ścieżka do pliku wyjściowego CSV.
         header (list): Nagłówki kolumn.
-        data (set): Dane do zapisania (zbiór unikalnych wartości).
+        data (dict): Dane do zapisania (słownik typu '@xsi.type' i list jego przykładów).
     """
     with open(file_path, mode="w", newline="") as file:
         writer = csv.writer(file)
         writer.writerow(header)  # Zapisz nagłówek kolumny
-        for row in sorted(data):  # Posortowane wartości dla czytelności
-            writer.writerow([row])
+        for xsi_type, examples in sorted(data.items()):  # Posortowane wartości dla czytelności
+            for example in examples:
+                writer.writerow([xsi_type, example])
 
 
 def main():
@@ -146,16 +150,16 @@ def main():
     data = fetch_data_from_api(f"{base_url}/network_objects", headers, auth)
 
     # Wyciąganie unikalnych wartości '@xsi.type'
-    print("Wyciąganie unikalnych wartości '@xsi.type'...")
-    unique_xsi_types_set = extract_unique_xsi_types(data)
+    print("Wyciąganie unikalnych wartości '@xsi.type' i przykładów...")
+    xsi_types_with_examples = extract_unique_xsi_types_with_examples(data)
 
     # Wyświetlenie wyników w terminalu
-    print(f"Znaleziono {len(unique_xsi_types_set)} unikalnych wartości:")
-    for xsi_type in unique_xsi_types_set:
-        print(xsi_type)
+    print(f"Znaleziono {len(xsi_types_with_examples)} unikalnych wartości:")
+    for xsi_type, examples in xsi_types_with_examples.items():
+        print(f"{xsi_type}: {examples[:5]}")
 
     # Zapisanie wyników do pliku CSV
-    save_to_csv(OUTPUT_FILE, ["@xsi.type"], unique_xsi_types_set)
+    save_to_csv_with_examples(OUTPUT_FILE, ["@xsi.type", "Example"], xsi_types_with_examples)
     print(f"Zapisano unikalne wartości do pliku: {OUTPUT_FILE}")
 
 
