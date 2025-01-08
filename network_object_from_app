@@ -1,6 +1,7 @@
 import json
-import requests
+
 import openpyxl
+import requests
 from requests.auth import HTTPBasicAuth
 
 # Stałe definiujące ścieżki i konfigurację
@@ -32,6 +33,23 @@ def fetch_data_from_api(url, headers, auth):
         print("Nie udało się zdekodować JSON.")
         exit(1)
 
+def extract_nested_objects(obj, extracted=[]):
+    """
+    Rekurencyjne wyodrębnianie obiektów sieciowych ze zagnieżdżonych struktur.
+    """
+    if isinstance(obj, dict):
+        if "network_object" in obj:  # Jeśli jest klucz 'network_object', przechodzimy w głąb
+            extract_nested_objects(obj["network_object"], extracted)
+        elif "id" in obj:  # Jeśli obiekt zawiera 'id', uznajemy go za obiekt sieciowy
+            extracted.append(obj)
+        else:
+            for key, value in obj.items():
+                extract_nested_objects(value, extracted)
+    elif isinstance(obj, list):
+        for item in obj:
+            extract_nested_objects(item, extracted)
+    return extracted
+
 def update_excel(file_path, network_objects):
     """
     Zaktualizuj plik Excel na podstawie obiektów sieciowych.
@@ -40,6 +58,9 @@ def update_excel(file_path, network_objects):
         file_path (str): Ścieżka do pliku Excel.
         network_objects (list): Lista obiektów sieciowych z API.
     """
+    # Wyodrębnianie zagnieżdżonych obiektów
+    extracted_objects = extract_nested_objects(network_objects)
+
     try:
         workbook = openpyxl.load_workbook(file_path)
     except FileNotFoundError:
@@ -56,14 +77,14 @@ def update_excel(file_path, network_objects):
         sheet = workbook["servers"]
 
     # Dodaj nowe dane do arkusza 'servers'
-    for obj in network_objects:
+    for obj in extracted_objects:
         sheet.append([
             obj.get("id", ""),
             obj.get("name", ""),
-            obj.get("ip", ""),  # IP do kolumny 'details'
+            obj.get("ip", ""),
             obj.get("comment", ""),
-            obj.get("application_id", ""),  # Application ID do kolumny 'member id'
-            obj.get("application_name", "")  # Opcjonalne pole, jeśli istnieje w API
+            obj.get("application_id", ""),
+            obj.get("application_name", "")
         ])
 
     # Zapisz zmiany w pliku Excel
@@ -97,15 +118,15 @@ def main():
     # Pobieranie danych z API dla aplikacji 1
     print("Pobieranie obiektów sieciowych z aplikacji CMDB...")
     data_app1 = fetch_data_from_api(app1_url, headers, auth)
-    network_objects_app1 = data_app1.get("network_objects", [])
+    network_objects_app1 = data_app1.get("network_objects", {})
 
     # Pobieranie danych z API dla aplikacji 2
     print("Pobieranie obiektów sieciowych z aplikacji NAT...")
     data_app2 = fetch_data_from_api(app2_url, headers, auth)
-    network_objects_app2 = data_app2.get("network_objects", [])
+    network_objects_app2 = data_app2.get("network_objects", {})
 
     # Łączenie wyników z obu aplikacji
-    all_network_objects = network_objects_app1 + network_objects_app2
+    all_network_objects = [network_objects_app1, network_objects_app2]
 
     # Aktualizacja pliku Excel
     print("Aktualizacja pliku Excel...")
