@@ -12,8 +12,9 @@ function main(workbook: ExcelScript.Workbook) {
         if (!input) return [];
         return input
             .replace(/&nbsp;/g, "") // Usuń twarde spacje
+            .replace(/\s+/g, "") // Usuń wszystkie spacje
             .split("<br>") // Rozdziel na podstawie <br>
-            .map((item) => item.trim()) // Usuń dodatkowe spacje
+            .map((item) => item.trim()) // Usuń nadmiarowe spacje
             .sort(); // Posortuj wartości w tablicy
     };
 
