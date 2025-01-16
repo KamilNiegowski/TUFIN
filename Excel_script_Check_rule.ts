@@ -7,18 +7,26 @@ function main(workbook: ExcelScript.Workbook) {
     const dataP2 = sheetP2.getUsedRange().getValues();
     const dataReport = sheetReport.getUsedRange().getValues();
 
-    // Iteruj przez wiersze arkusza P2
+    // Iteracja przez wiersze arkusza P2
     for (let i = 1; i < dataP2.length; i++) { // Zakładam, że pierwszy wiersz to nagłówki
-        const p2Source = dataP2[i][5]?.toString().split(" ").sort().join(" "); // Source w P2 (kolumna F)
-        const p2Destination = dataP2[i][6]?.toString().split(" ").sort().join(" "); // Destination w P2 (kolumna G)
+        const p2SourceRaw = dataP2[i][5]?.toString().trim(); // Source w P2 (kolumna F)
+        const p2DestinationRaw = dataP2[i][6]?.toString().trim(); // Destination w P2 (kolumna G)
+
+        // Ignoruj puste pola
+        const p2Source = p2SourceRaw ? p2SourceRaw.split(" ").sort().join(" ") : "";
+        const p2Destination = p2DestinationRaw ? p2DestinationRaw.split(" ").sort().join(" ") : "";
 
         let matchFound = false;
 
-        // Iteruj przez wiersze arkusza Rule_report
+        // Iteracja przez wiersze arkusza Rule_report
         for (let j = 1; j < dataReport.length; j++) {
-            const reportSource = dataReport[j][5]?.toString().split(" ").sort().join(" "); // Source w Rule_report (kolumna F)
-            const reportDestination = dataReport[j][6]?.toString().split(" ").sort().join(" "); // Destination w Rule_report (kolumna G)
+            const reportSourceRaw = dataReport[j][5]?.toString().trim(); // Source w Rule_report (kolumna F)
+            const reportDestinationRaw = dataReport[j][6]?.toString().trim(); // Destination w Rule_report (kolumna G)
             const reportID = dataReport[j][3]; // ID on Device w Rule_report (kolumna D)
+
+            // Ignoruj puste pola
+            const reportSource = reportSourceRaw ? reportSourceRaw.split(" ").sort().join(" ") : "";
+            const reportDestination = reportDestinationRaw ? reportDestinationRaw.split(" ").sort().join(" ") : "";
 
             // Sprawdź, czy Source i Destination pasują
             if (p2Source === reportSource && p2Destination === reportDestination) {
