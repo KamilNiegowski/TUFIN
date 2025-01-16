@@ -7,14 +7,16 @@ function main(workbook: ExcelScript.Workbook) {
 
     console.log(`Liczba wierszy w P2: ${dataP2.length}, w Rule_report: ${dataReport.length}`);
 
-    // Funkcja do czyszczenia i sortowania danych
+    // Funkcja do czyszczenia, rozdzielania i sortowania danych
     const cleanAndSplit = (input: string): string[] => {
         if (!input) return [];
         return input
             .replace(/&nbsp;/g, "") // Usuń twarde spacje
-            .replace(/\s+/g, "") // Usuń wszystkie spacje
-            .split("<br>") // Rozdziel na podstawie <br>
-            .map((item) => item.trim()) // Usuń nadmiarowe spacje
+            .replace(/<br>/g, " ") // Zamień <br> na spację
+            .replace(/\s+/g, " ") // Usuń wielokrotne spacje
+            .trim() // Usuń początkowe i końcowe spacje
+            .split(" ") // Rozdziel na podstawie spacji
+            .map((item) => item.trim()) // Usuń dodatkowe spacje z każdego elementu
             .sort(); // Posortuj wartości w tablicy
     };
 
