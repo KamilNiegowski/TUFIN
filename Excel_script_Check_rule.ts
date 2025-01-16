@@ -19,8 +19,8 @@ function main(workbook: ExcelScript.Workbook) {
     };
 
     for (let i = 1; i < dataP2.length; i++) {
-        const p2SourceRaw = dataP2[i][5]?.toString() || ""; // Source w P2 (kolumna F)
-        const p2DestinationRaw = dataP2[i][6]?.toString() || ""; // Destination w P2 (kolumna G)
+        const p2SourceRaw = dataP2[i][6]?.toString() || ""; // Source w P2 (kolumna G = indeks 6)
+        const p2DestinationRaw = dataP2[i][7]?.toString() || ""; // Destination w P2 (kolumna H = indeks 7)
 
         const p2Source = cleanAndSplit(p2SourceRaw); // Normalizacja Source
         const p2Destination = cleanAndSplit(p2DestinationRaw); // Normalizacja Destination
@@ -31,7 +31,7 @@ function main(workbook: ExcelScript.Workbook) {
 
         // Znajdź wszystkie wiersze w Rule_report z pasującym Source
         const matchingRows = dataReport.filter((row) => {
-            const reportSourceRaw = row[5]?.toString() || ""; // Source w Rule_report (kolumna F)
+            const reportSourceRaw = row[6]?.toString() || ""; // Source w Rule_report (kolumna G = indeks 6)
             const reportSource = cleanAndSplit(reportSourceRaw);
             return JSON.stringify(reportSource) === JSON.stringify(p2Source); // Porównaj Source
         });
@@ -40,9 +40,9 @@ function main(workbook: ExcelScript.Workbook) {
 
         // Przejdź przez znalezione wiersze i sprawdź Destination
         for (const row of matchingRows) {
-            const reportDestinationRaw = row[6]?.toString() || ""; // Destination w Rule_report (kolumna G)
+            const reportDestinationRaw = row[7]?.toString() || ""; // Destination w Rule_report (kolumna H = indeks 7)
             const reportDestination = cleanAndSplit(reportDestinationRaw);
-            const reportID = row[4]; // ID on Device w Rule_report (kolumna E)
+            const reportID = row[5]?.toString() || ""; // ID on Device w Rule_report (kolumna 5 = indeks 5)
 
             if (JSON.stringify(reportDestination) === JSON.stringify(p2Destination)) {
                 console.log(`Match found for row ${i}. ID: ${reportID}`);
