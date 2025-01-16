@@ -21,6 +21,13 @@ function main(workbook: ExcelScript.Workbook) {
     };
 
     for (let i = 1; i < dataP2.length; i++) {
+        // Sprawdź, czy kolumna O (indeks 14) jest już wypełniona
+        const existingValue = dataP2[i][14]?.toString().trim();
+        if (existingValue) {
+            console.log(`Row ${i}: Kolumna O zawiera już wartość "${existingValue}", pomijam ten wiersz.`);
+            continue; // Pomijamy ten wiersz
+        }
+
         // Pobierz dane Source i Destination z P2
         const p2SourceRaw = dataP2[i][5]?.toString() || ""; // Source w P2 (kolumna F)
         const p2DestinationRaw = dataP2[i][7]?.toString() || ""; // Destination w P2 (kolumna G)
