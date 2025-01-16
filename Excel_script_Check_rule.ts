@@ -8,23 +8,22 @@ function main(workbook: ExcelScript.Workbook) {
     console.log(`Liczba wierszy w P2: ${dataP2.length}, w Rule_report: ${dataReport.length}`);
 
     // Funkcja do czyszczenia i sortowania danych
-    const cleanAndSort = (input: string): string[] => {
+    const cleanAndSplit = (input: string): string[] => {
         if (!input) return [];
         return input
             .replace(/&nbsp;/g, "") // Usuń twarde spacje
-            .replace(/\s+/g, "") // Usuń wszystkie spacje
             .split("<br>") // Rozdziel na podstawie <br>
-            .map((item) => item.trim()) // Usuń nadmiarowe spacje
+            .map((item) => item.trim()) // Usuń dodatkowe spacje
             .sort(); // Posortuj wartości w tablicy
     };
 
     for (let i = 1; i < dataP2.length; i++) {
         // Pobierz dane Source i Destination z P2
         const p2SourceRaw = dataP2[i][5]?.toString() || ""; // Source w P2 (kolumna F)
-        const p2DestinationRaw = dataP2[i][7]?.toString() || ""; // Destination w P2 (kolumna G)
+        const p2DestinationRaw = dataP2[i][6]?.toString() || ""; // Destination w P2 (kolumna G)
 
-        const p2Source = cleanAndSort(p2SourceRaw); // Normalizacja i sortowanie Source
-        const p2Destination = cleanAndSort(p2DestinationRaw); // Normalizacja i sortowanie Destination
+        const p2Source = cleanAndSplit(p2SourceRaw); // Normalizacja i sortowanie Source
+        const p2Destination = cleanAndSplit(p2DestinationRaw); // Normalizacja i sortowanie Destination
 
         console.log(`P2 row ${i}: Source: ${p2Source.join(", ")}, Destination: ${p2Destination.join(", ")}`);
 
@@ -32,8 +31,8 @@ function main(workbook: ExcelScript.Workbook) {
 
         // Filtruj wiersze w Rule_report, które pasują na podstawie Source
         const matchingRows = dataReport.filter((row) => {
-            const reportSourceRaw = row[6]?.toString() || ""; // Source w Rule_report (kolumna F)
-            const reportSource = cleanAndSort(reportSourceRaw); // Normalizacja i sortowanie Source z Rule_report
+            const reportSourceRaw = row[5]?.toString() || ""; // Source w Rule_report (kolumna F)
+            const reportSource = cleanAndSplit(reportSourceRaw); // Normalizacja i sortowanie Source z Rule_report
             return JSON.stringify(reportSource) === JSON.stringify(p2Source); // Porównaj Source
         });
 
@@ -41,8 +40,8 @@ function main(workbook: ExcelScript.Workbook) {
 
         // Przejdź przez znalezione wiersze i sprawdź Destination
         for (const row of matchingRows) {
-            const reportDestinationRaw = row[7]?.toString() || ""; // Destination w Rule_report (kolumna G)
-            const reportDestination = cleanAndSort(reportDestinationRaw); // Normalizacja i sortowanie Destination z Rule_report
+            const reportDestinationRaw = row[6]?.toString() || ""; // Destination w Rule_report (kolumna G)
+            const reportDestination = cleanAndSplit(reportDestinationRaw); // Normalizacja i sortowanie Destination z Rule_report
             const reportID = row[4]; // ID on Device w Rule_report (kolumna E)
 
             if (JSON.stringify(reportDestination) === JSON.stringify(p2Destination)) {
