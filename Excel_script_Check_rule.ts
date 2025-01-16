@@ -7,33 +7,44 @@ function main(workbook: ExcelScript.Workbook) {
 
     console.log(`Liczba wierszy w P2: ${dataP2.length}, w Rule_report: ${dataReport.length}`);
 
+    // Funkcja do przetwarzania danych
+    const cleanAndSplit = (input: string): string[] => {
+        if (!input) return [];
+        return input
+            .replace(/&nbsp;/g, "") // Usuń twarde spacje
+            .replace(/\s+/g, "") // Usuń wszystkie spacje
+            .split("<br>") // Rozdziel na podstawie <br>
+            .map((item) => item.trim()) // Usuń nadmiarowe spacje
+            .sort(); // Posortuj dla spójności
+    };
+
     for (let i = 1; i < dataP2.length; i++) {
-        const p2SourceRaw = dataP2[i][5]?.toString().trim(); // Source w P2 (kolumna F)
-        const p2DestinationRaw = dataP2[i][6]?.toString().trim(); // Destination w P2 (kolumna G)
+        const p2SourceRaw = dataP2[i][5]?.toString() || ""; // Source w P2 (kolumna F)
+        const p2DestinationRaw = dataP2[i][6]?.toString() || ""; // Destination w P2 (kolumna G)
 
-        const p2Source = p2SourceRaw ? p2SourceRaw.split(" ").sort().join(" ") : "";
-        const p2Destination = p2DestinationRaw ? p2DestinationRaw.split(" ").sort().join(" ") : "";
+        const p2Source = cleanAndSplit(p2SourceRaw); // Normalizacja Source
+        const p2Destination = cleanAndSplit(p2DestinationRaw); // Normalizacja Destination
 
-        console.log(`P2 row ${i}: Source: ${p2Source}, Destination: ${p2Destination}`);
+        console.log(`P2 row ${i}: Source: ${p2Source.join(", ")}, Destination: ${p2Destination.join(", ")}`);
 
         let matchFound = false;
 
         // Znajdź wszystkie wiersze w Rule_report z pasującym Source
         const matchingRows = dataReport.filter((row) => {
-            const reportSourceRaw = row[5]?.toString().trim(); // Source w Rule_report (kolumna F)
-            const reportSource = reportSourceRaw ? reportSourceRaw.split(" ").sort().join(" ") : "";
-            return reportSource === p2Source; // Porównaj Source
+            const reportSourceRaw = row[5]?.toString() || ""; // Source w Rule_report (kolumna F)
+            const reportSource = cleanAndSplit(reportSourceRaw);
+            return JSON.stringify(reportSource) === JSON.stringify(p2Source); // Porównaj Source
         });
 
-        console.log(`Found ${matchingRows.length} matching rows for Source: ${p2Source}`);
+        console.log(`Found ${matchingRows.length} matching rows for Source: ${p2Source.join(", ")}`);
 
         // Przejdź przez znalezione wiersze i sprawdź Destination
         for (const row of matchingRows) {
-            const reportDestinationRaw = row[6]?.toString().trim(); // Destination w Rule_report (kolumna G)
-            const reportDestination = reportDestinationRaw ? reportDestinationRaw.split(" ").sort().join(" ") : "";
+            const reportDestinationRaw = row[6]?.toString() || ""; // Destination w Rule_report (kolumna G)
+            const reportDestination = cleanAndSplit(reportDestinationRaw);
             const reportID = row[4]; // ID on Device w Rule_report (kolumna E)
 
-            if (p2Destination === reportDestination) {
+            if (JSON.stringify(reportDestination) === JSON.stringify(p2Destination)) {
                 console.log(`Match found for row ${i}. ID: ${reportID}`);
                 sheetP2.getCell(i, 14).setValue(reportID); // Wstaw do kolumny O (indeks 14)
                 matchFound = true;
