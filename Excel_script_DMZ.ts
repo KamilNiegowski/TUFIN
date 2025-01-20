@@ -4,6 +4,10 @@ function main(workbook: ExcelScript.Workbook) {
     const sheetServices = workbook.getWorksheet("Services") || workbook.addWorksheet("Services");
     const sheetConnections = workbook.getWorksheet("Connections") || workbook.addWorksheet("Connections");
 
+    // Ustawienia początkowe
+    const initialServiceID = 16392; // Początkowe ID dla usług
+    const startRowForServices = 2; // Wiersz, od którego zaczyna się zapis w arkuszu Services
+
     // Pobranie danych z ACTUAL RULE
     const actualRuleData = sheetActualRule.getUsedRange().getValues();
 
@@ -71,7 +75,9 @@ function main(workbook: ExcelScript.Workbook) {
     });
 
     sheetServices.getRange("A1:C1").setValues([["ID", "name", "details"]]);
-    sheetServices.getRange(`A${startRowForServices}:C${startRowForServices + servicesData.length - 1}`).setValues(servicesData);
+    sheetServices.getRange(
+        `A${startRowForServices}:C${startRowForServices + servicesData.length - 1}`
+    ).setValues(servicesData);
 
     // Funkcja formatowania szczegółów IP
     function formatIPDetails(ip: string): string {
