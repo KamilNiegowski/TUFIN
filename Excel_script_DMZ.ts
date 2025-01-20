@@ -1,52 +1,42 @@
-function main(workbook: ExcelScript.Workbook) {
-    const sheetActualRule = workbook.getWorksheet("ACTUAL RULE");
-    const sheetServers = workbook.getWorksheet("Servers") || workbook.addWorksheet("Servers");
+// Zapisz unikalne adresy w arkuszu Servers
+const serversData: (string | number)[][] = [];
+const existingServers = sheetServers.getUsedRange()?.getValues() || [];
 
-    // Pobranie danych z ACTUAL RULE
-    const actualRuleData = sheetActualRule.getUsedRange().getValues();
+// Pobierz już istniejące adresy z arkusza Servers
+const existingIPs = new Set(existingServers.map(row => row[2])); // Kolumna "details" (indeks 2)
 
-    // Pobranie istniejących adresów IP z arkusza Servers
-    const serversData = sheetServers.getUsedRange()?.getValues() || [];
-    const existingIPs = new Set<string>();
-    const idColumnIndex = 4; // Kolumna z ID w arkuszu Servers (5 w Excelu = indeks 4)
-    const nameColumnIndex = 1; // Kolumna "name" w arkuszu Servers (2 w Excelu = indeks 1)
+uniqueServers.forEach((lines, ip) => {
+    const details = formatIPDetails(ip);
 
-    for (let i = 1; i < serversData.length; i++) {
-        if (serversData[i][idColumnIndex] === 18) {
-            existingIPs.add(serversData[i][nameColumnIndex] as string);
-        }
+    // Dodaj tylko nowe adresy IP, jeśli nie istnieją w "details"
+    if (!existingIPs.has(details)) {
+        serversData.push([serversData.length + 1, ip, details, 18]); // Dodaj member id = 18
+        existingIPs.add(details);
     }
+});
 
-    // Zbiór nowych adresów IP
-    const newIPs: (string | number)[][] = [];
+// Zapis do arkusza Servers
+sheetServers.getRange("A1:D1").setValues([["ID", "name", "details", "member id"]]);
+sheetServers.getRange(`A2:D${serversData.length + 1}`).setValues(serversData);
 
-    // Przetwarzanie danych ACTUAL RULE
-    for (let i = 1; i < actualRuleData.length; i++) {
-        const sourceIPs = (actualRuleData[i][0] as string).split("\n");
-        const destinationIPs = (actualRuleData[i][1] as string).split("\n");
+// Przetwarzanie usług (Services)
+const servicesData: (string | number)[][] = [];
+const existingServices = sheetServices.getUsedRange()?.getValues() || [];
+const existingServiceDetails = new Set(existingServices.map(row => row[2])); // Kolumna "details" (indeks 2)
 
-        // Dodaj adresy IP, jeśli ich jeszcze nie ma w existingIPs
-        sourceIPs.forEach(ip => {
-            if (!existingIPs.has(ip)) {
-                newIPs.push([serversData.length + newIPs.length + 1, ip, formatIPDetails(ip), "N/A", 18]);
-                existingIPs.add(ip);
-            }
-        });
+uniqueServices.forEach(service => {
+    const details = formatServiceDetails(service);
 
-        destinationIPs.forEach(ip => {
-            if (!existingIPs.has(ip)) {
-                newIPs.push([serversData.length + newIPs.length + 1, ip, formatIPDetails(ip), "N/A", 18]);
-                existingIPs.add(ip);
-            }
-        });
+    // Dodaj tylko nowe usługi, jeśli ich `details` jeszcze nie istnieje
+    if (!existingServiceDetails.has(details)) {
+        servicesData.push([initialServiceID + servicesData.length, service, details]);
+        existingServiceDetails.add(details);
     }
+});
 
-    // Dodaj nowe adresy IP do arkusza Servers
-    if (newIPs.length > 0) {
-        const startRow = serversData.length + 1;
-        sheetServers.getRange(`A${startRow}:E${startRow + newIPs.length - 1}`).setValues(newIPs);
-    }
-}
+// Zapis do arkusza Services
+sheetServices.getRange("A1:C1").setValues([["ID", "name", "details"]]);
+sheetServices.getRange(`A${startRowForServices}:C${startRowForServices + servicesData.length - 1}`).setValues(servicesData);
 
 // Funkcja formatowania szczegółów IP
 function formatIPDetails(ip: string): string {
@@ -56,6 +46,21 @@ function formatIPDetails(ip: string): string {
         return ip;
     }
     return ip; // Zwraca IP w przypadku gdy nie jest to poprawny format
+}
+
+// Funkcja formatowania szczegółów usługi
+function formatServiceDetails(service: string): string {
+    const tcpUdpPattern = /^(TCP|UDP)\s+(\d+)(?:-(\d+))?$/i;
+    const match = service.match(tcpUdpPattern);
+
+    if (match) {
+        const protocol = match[1].toLowerCase();
+        const portStart = match[2];
+        const portEnd = match[3];
+        return portEnd ? `${protocol}:${portStart}-${portEnd}` : `${protocol}:${portStart}`;
+    }
+
+    return service; // Zwraca oryginalną wartość, jeśli nie pasuje do wzorca
 }
 
 // Funkcja sprawdzająca, czy ciąg znaków to adres IP
