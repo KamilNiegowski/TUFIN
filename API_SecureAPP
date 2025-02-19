@@ -1,0 +1,75 @@
+import json
+import requests
+import xml.etree.ElementTree as ET
+
+def main():
+    # Wczytanie konfiguracji z pliku config.json
+    with open('config.json', 'r') as f:
+        config = json.load(f)
+
+    securetrack_base = config['securetrack_test_s2-d-sv-prod-sms']
+    username = config['username']
+    password = config['password']
+    secureapp_cmdb = config['secureapp_CMBD']
+    secureapp_nat = config['secureapp_NAT']
+
+    # Pobranie reguł z API SecureTrack
+    rules_url = f"{securetrack_base}/rules"
+    response = requests.get(rules_url, auth=(username, password))
+    response.raise_for_status()
+
+    # Parsowanie otrzymanego XML do drzewa
+    root = ET.fromstring(response.content)
+
+    # Funkcja pobierająca adres IP dla obiektu sieciowego po danym ID
+    def get_network_object_ip(network_id):
+        network_obj_url = f"{securetrack_base}/network_objects/{network_id}"
+        resp = requests.get(network_obj_url, auth=(username, password))
+        resp.raise_for_status()
+        data = resp.json()
+        # Struktura odpowiedzi zakładamy podobną do:
+        # { "network_objects": { "network_object": [ { "ip": "10.99.31.157", ... } ] } }
+        net_obj = data.get('network_object') or data.get('network_objects', {}).get('network_object')
+        if isinstance(net_obj, list) and net_obj:
+            return net_obj[0].get('ip')
+        elif isinstance(net_obj, dict):
+            return net_obj.get('ip')
+        return None
+
+    # Funkcja sprawdzająca, czy dany adres IP występuje w określonym endpointzie SecureApp
+    def ip_exists_in_app(ip, endpoint):
+        search_url = f"{endpoint}/search"
+        params = {"ip": ip}
+        resp = requests.get(search_url, params=params)
+        resp.raise_for_status()
+        results = resp.json()
+        return bool(results)
+
+    cmdb_count = 0
+    nat_count = 0
+
+    # Iteracja po wszystkich regułach – każda obecność elementu <rule> oznacza nową regułę
+    for rule in root.findall('rule'):
+        dst_network = rule.find('./binding/dst_network')
+        if dst_network is None:
+            continue
+
+        network_id_elem = dst_network.find('id')
+        if network_id_elem is None:
+            continue
+
+        network_id = network_id_elem.text.strip()
+        ip = get_network_object_ip(network_id)
+        if not ip:
+            continue
+
+        if ip_exists_in_app(ip, secureapp_cmdb):
+            cmdb_count += 1
+        if ip_exists_in_app(ip, secureapp_nat):
+            nat_count += 1
+
+    print(f"Łącznie znaleziono adresów w SecureApp_CMDB: {cmdb_count}")
+    print(f"Łącznie znaleziono adresów w SecureApp_NAT: {nat_count}")
+
+if __name__ == "__main__":
+    main()
