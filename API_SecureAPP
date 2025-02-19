@@ -7,11 +7,12 @@ def main():
     with open('config.json', 'r') as f:
         config = json.load(f)
 
-    securetrack_base = config['securetrack_test_s2-d-sv-prod-sms']
-    username = config['username']
-    password = config['password']
-    secureapp_cmdb = config['secureapp_CMBD']
-    secureapp_nat = config['secureapp_NAT']
+    tufin_config = config['tufin']
+    securetrack_base = tufin_config['securetrack_test_s2-d-sv-prod-sms']
+    username = tufin_config['username']
+    password = tufin_config['password']
+    secureapp_cmdb = tufin_config['secureapp_CMBD']
+    secureapp_nat = tufin_config['secureapp_NAT']
 
     # Pobranie reguł z API SecureTrack
     rules_url = f"{securetrack_base}/rules"
@@ -21,14 +22,13 @@ def main():
     # Parsowanie otrzymanego XML do drzewa
     root = ET.fromstring(response.content)
 
-    # Funkcja pobierająca adres IP dla obiektu sieciowego po danym ID
+    # Funkcja pobierająca adres IP obiektu sieciowego po danym ID
     def get_network_object_ip(network_id):
         network_obj_url = f"{securetrack_base}/network_objects/{network_id}"
         resp = requests.get(network_obj_url, auth=(username, password))
         resp.raise_for_status()
         data = resp.json()
-        # Struktura odpowiedzi zakładamy podobną do:
-        # { "network_objects": { "network_object": [ { "ip": "10.99.31.157", ... } ] } }
+        # Zakładamy strukturę odpowiedzi: { "network_objects": { "network_object": [ { "ip": "10.99.31.157", ... } ] } }
         net_obj = data.get('network_object') or data.get('network_objects', {}).get('network_object')
         if isinstance(net_obj, list) and net_obj:
             return net_obj[0].get('ip')
