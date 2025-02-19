@@ -4,6 +4,7 @@ import xml.etree.ElementTree as ET
 import urllib3
 import openpyxl
 import re
+import sys
 
 # Wyłączenie ostrzeżeń o braku weryfikacji SSL
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -12,6 +13,9 @@ urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 next_server_id = 3
 server_id_by_obj = {}       # mapuje id obiektu (z API) na przypisany numer (Excel)
 server_details_to_id = {}   # mapuje rozstrzygnięte dane (details) obiektu na przypisany numer
+
+# Lista obiektów, które nie wystąpiły w SecureApp
+objects_not_found = []
 
 # Globalne zmienne dotyczące arkusza Excel
 servers_sheet = None
@@ -139,13 +143,13 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
              a w details – rozstrzygnięty adres (np. adres IP, subnet lub range).
            * Sprawdzamy najpierw w SecureApp_CMDB, potem w SecureApp_NAT.
            * Jeśli obiekt nie istnieje w obu (lub przy błędach) – zapisujemy rekord do arkusza "servers"
-             z application name = "External companies".
+             z application name = "External companies" oraz dodajemy go do listy objects_not_found.
       - Dla obiektów typu group:
            * Rekurencyjnie przetwarzamy wszystkich członków (<member>),
              zbierając ich przypisane numery.
-           * Zapisujemy rekord grupy do arkusza "servers" z details ustawionym na "group" i application name = "External companies".
+           * Zapisujemy rekord grupy do arkusza "servers" z details = "group" i application name = "External companies".
     """
-    global next_server_id, server_id_by_obj, server_details_to_id
+    global next_server_id, server_id_by_obj, server_details_to_id, objects_not_found
 
     net_obj = get_network_object_by_id(obj_id, securetrack_base, username, password)
     if net_obj is None:
@@ -194,9 +198,7 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
         next_server_id += 1
         server_id_by_obj[obj_id] = assigned_id
 
-        # Ustalanie wartości pól rekordu:
-        # Jeśli obiekt posiada adres IP, w polu name zapisujemy nazwę z <name>,
-        # a w details – rozstrzygnięty adres (np. adres IP, subnet lub range).
+        # Ustalanie wartości pól rekordu
         rec_name = obj_name if obj_name and re.search(r'\d+\.\d+\.\d+\.\d+', details_value) else details_value
         rec_details = details_value if re.search(r'\d+\.\d+\.\d+\.\d+', details_value) else ""
         record = {
@@ -207,6 +209,7 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
             "member id": "",
             "application name": "External companies"
         }
+        # Sprawdzamy najpierw w SecureApp_CMDB; jeśli tam znaleziono, nie dodajemy rekordu
         if ip_exists_in_app(details_value, secureapp_cmdb, username, password):
             server_details_to_id[details_value] = assigned_id
             return assigned_id
@@ -217,6 +220,8 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
             write_record_to_sheet(record)
             server_details_to_id[details_value] = assigned_id
             add_example(record, type_val)
+            # Dodajemy rekord do listy obiektów, które nie znaleziono w SecureApp
+            objects_not_found.append(record)
             return assigned_id
 
 def process_rule_networks(rule_elem, securetrack_base, username, password, secureapp_cmdb, secureapp_nat, field):
@@ -298,7 +303,7 @@ def write_examples_to_sheet(examples):
         current_row += 1
 
 def main():
-    global servers_sheet, current_row
+    global servers_sheet, current_row, objects_not_found
 
     # Wczytanie konfiguracji z pliku config.json (klucze pod "tufin")
     with open('config.json', 'r') as f:
@@ -326,9 +331,11 @@ def main():
     for rule in rules_root.findall('rule'):
         processed += 1
         print(f"Przetworzono {processed} z {total_rules} reguł")
-        # Przetwarzamy obiekty zarówno z pola src_network jak i dst_network
         process_rule_networks(rule, securetrack_base, username, password, secureapp_cmdb, secureapp_nat, "src_network")
         process_rule_networks(rule, securetrack_base, username, password, secureapp_cmdb, secureapp_nat, "dst_network")
+        if processed == total_rules:
+            print("Wszystkie reguły zostały przetworzone. Kończenie działania skryptu.")
+            break
 
     # Pobieramy wszystkie obiekty sieciowe z API (pełny zbiór) i przetwarzamy je, aby upewnić się, że nie ma duplikatów
     url = f"{securetrack_base}/network_objects/"
@@ -340,6 +347,11 @@ def main():
         if obj_id_elem is not None and obj_id_elem.text:
             obj_id = obj_id_elem.text.strip()
             process_object(obj_id, securetrack_base, username, password, secureapp_cmdb, secureapp_nat)
+
+    # Wypisujemy wszystkie obiekty, które nie znalazły się w SecureApp
+    print("Obiekty, które nie zostały znalezione w SecureApp (dodane do arkusza 'servers'):")
+    for rec in objects_not_found:
+        print(f"ID: {rec.get('id')}, Name: {rec.get('name')}, Details: {rec.get('details')}")
 
     # Pobieramy przykłady (po dwa dla każdego typu) z wszystkich obiektów
     examples = get_examples_by_type(securetrack_base, username, password)
