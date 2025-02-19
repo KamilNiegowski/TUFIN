@@ -143,7 +143,7 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
       - Dla obiektów typu group:
            * Rekurencyjnie przetwarzamy wszystkich członków (<member>),
              zbierając ich przypisane numery.
-           * Zapisujemy rekord grupy do arkusza "servers" z details = "group" i application name = "External companies".
+           * Zapisujemy rekord grupy do arkusza "servers" z details ustawionym na "group" i application name = "External companies".
     """
     global next_server_id, server_id_by_obj, server_details_to_id
 
@@ -178,7 +178,7 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
         next_server_id += 1
         record = {
             "id": assigned_id,
-            "name": obj_name,
+            "name": obj_name,  # dla grup nazwa to nazwa grupy
             "details": "group",
             "comment": "",
             "member id": ", ".join(member_ids),
@@ -196,7 +196,7 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
 
         # Ustalanie wartości pól rekordu:
         # Jeśli obiekt posiada adres IP, w polu name zapisujemy nazwę z <name>,
-        # a w details – rozstrzygnięty adres. W przeciwnym razie zapisujemy same rozstrzygnięte dane.
+        # a w details – rozstrzygnięty adres (np. adres IP, subnet lub range).
         rec_name = obj_name if obj_name and re.search(r'\d+\.\d+\.\d+\.\d+', details_value) else details_value
         rec_details = details_value if re.search(r'\d+\.\d+\.\d+\.\d+', details_value) else ""
         record = {
@@ -207,8 +207,6 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
             "member id": "",
             "application name": "External companies"
         }
-        # Sprawdzamy najpierw w SecureApp_CMDB; jeśli tam znaleziono, nie dodajemy rekordu,
-        # w przeciwnym razie sprawdzamy w SecureApp_NAT
         if ip_exists_in_app(details_value, secureapp_cmdb, username, password):
             server_details_to_id[details_value] = assigned_id
             return assigned_id
@@ -224,7 +222,7 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
 def process_rule_networks(rule_elem, securetrack_base, username, password, secureapp_cmdb, secureapp_nat, field):
     """
     Dla danego elementu reguły (rule_elem) przetwarza obiekt sieciowy z pola field,
-    gdzie field to np. "dst_network" lub "src_network".
+    gdzie field to np. "src_network" lub "dst_network".
     Jeśli element o podanej nazwie istnieje, pobiera jego <id> i wywołuje process_object.
     """
     net_elem = rule_elem.find(field)
@@ -280,7 +278,6 @@ def get_examples_by_type(securetrack_base, username, password):
 def write_examples_to_sheet(examples):
     """Zapisuje przykłady (po 2 dla każdego typu) do arkusza 'servers' poniżej głównych rekordów."""
     global current_row, servers_sheet
-    # Dodaj nagłówek sekcji przykładów
     servers_sheet.cell(row=current_row, column=1, value="--- Przykłady dla każdego typu ---")
     current_row += 1
     for t, rec_list in examples.items():
@@ -298,7 +295,6 @@ def write_examples_to_sheet(examples):
             for col_index, value in enumerate(row_data, start=1):
                 servers_sheet.cell(row=current_row, column=col_index, value=value)
             current_row += 1
-        # Pusty wiersz między typami
         current_row += 1
 
 def main():
@@ -317,29 +313,33 @@ def main():
     # Otwieramy plik Excel "import_applications_template.xlsx" i wybieramy arkusz "servers"
     wb = openpyxl.load_workbook("import_applications_template.xlsx")
     servers_sheet = wb["servers"]
-    current_row = 4  # Zaczynamy zapisywać od wiersza 4
+    current_row = 4
 
-    # Pobieramy wszystkie obiekty sieciowe z API SecureTrack (pełny zbiór)
+    # Pobieramy reguły z API i wyświetlamy postęp
+    rules_url = f"{securetrack_base}/rules"
+    rules_resp = requests.get(rules_url, auth=(username, password), verify=False)
+    rules_resp.raise_for_status()
+    rules_root = ET.fromstring(rules_resp.content)
+    total_rules = int(rules_root.find('count').text) if rules_root.find('count') is not None else 0
+    print(f"Łączna liczba reguł: {total_rules}")
+    processed = 0
+    for rule in rules_root.findall('rule'):
+        processed += 1
+        print(f"Przetworzono {processed} z {total_rules} reguł")
+        # Przetwarzamy obiekty zarówno z pola src_network jak i dst_network
+        process_rule_networks(rule, securetrack_base, username, password, secureapp_cmdb, secureapp_nat, "src_network")
+        process_rule_networks(rule, securetrack_base, username, password, secureapp_cmdb, secureapp_nat, "dst_network")
+
+    # Pobieramy wszystkie obiekty sieciowe z API (pełny zbiór) i przetwarzamy je, aby upewnić się, że nie ma duplikatów
     url = f"{securetrack_base}/network_objects/"
     resp = requests.get(url, auth=(username, password), verify=False)
     resp.raise_for_status()
     xml_root = ET.fromstring(resp.content)
-
-    # Przetwarzamy wszystkie obiekty (sprawdzamy po details, aby nie dodawać duplikatów)
     for net_obj in xml_root.findall('.//network_object'):
         obj_id_elem = net_obj.find('id')
         if obj_id_elem is not None and obj_id_elem.text:
             obj_id = obj_id_elem.text.strip()
             process_object(obj_id, securetrack_base, username, password, secureapp_cmdb, secureapp_nat)
-
-    # Dodatkowo, pobieramy reguły z API (z endpointu /rules) i przetwarzamy obiekty z pola src_network
-    rules_url = f"{securetrack_base}/rules"
-    rules_resp = requests.get(rules_url, auth=(username, password), verify=False)
-    rules_resp.raise_for_status()
-    rules_root = ET.fromstring(rules_resp.content)
-    for rule in rules_root.findall('rule'):
-        process_rule_networks(rule, securetrack_base, username, password, secureapp_cmdb, secureapp_nat, "src_network")
-        # Dla uzupełnienia – można też przetwarzać dst_network, ale jeśli już to mamy w pełnym zbiorze, to nie będzie duplikatów
 
     # Pobieramy przykłady (po dwa dla każdego typu) z wszystkich obiektów
     examples = get_examples_by_type(securetrack_base, username, password)
