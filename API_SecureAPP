@@ -17,7 +17,7 @@ server_details_to_id = {}   # mapuje rozstrzygnięte dane (details) obiektu na p
 servers_sheet = None
 current_row = 4  # Zaczynamy zapisywać od wiersza 4
 
-# Globalna struktura do zbierania przykładów dla każdego typu
+# Globalna struktura do zbierania przykładów dla każdego typu (opcjonalnie)
 examples_by_type = {}
 
 def netmask_to_prefix(netmask):
@@ -84,7 +84,7 @@ def ip_exists_in_app(address, endpoint, username, password):
     """
     Sprawdza, czy dany adres (lub nazwa) występuje w SecureApp,
     korzystając z endpointa: {endpoint}?ip={address} oraz autoryzacji.
-    Jeśli serwer zwróci 404 lub wystąpią inne błędy, zwracamy False.
+    Jeśli serwer zwróci 404 lub wystąpią inne błędy, funkcja zwraca False.
     """
     query_url = f"{endpoint}?ip={address}"
     try:
@@ -133,25 +133,20 @@ def add_example(record, obj_type):
 def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb, secureapp_nat):
     """
     Rekurencyjnie przetwarza obiekt sieciowy:
-      - Jeśli obiekt już został przetworzony (sprawdzamy po details),
-        zwraca przypisany numer.
+      - Sprawdzamy przed dodaniem (po rozstrzygniętym polu details) czy taki obiekt już istnieje.
       - Dla obiektów niebędących grupą:
-           * Rozwiązuje adres.
-           * Dla obiektów posiadających adres IP – w polu name zapisujemy nazwę (z <name>),
-             a w details zapisujemy rozstrzygnięty adres (np. IP, subnet lub range).
-           * Sprawdzamy najpierw w SecureApp_CMDB; jeśli tam jest, zwracamy numer.
-           * W przeciwnym razie sprawdzamy w SecureApp_NAT.
-           * Jeśli w obu (lub przy błędach) nie ma – zapisujemy rekord do arkusza 'servers'
+           * Jeśli obiekt posiada adres IP, w polu name zapisujemy nazwę (z <name>),
+             a w details – rozstrzygnięty adres (np. adres IP, subnet lub range).
+           * Sprawdzamy najpierw w SecureApp_CMDB, potem w SecureApp_NAT.
+           * Jeśli obiekt nie istnieje w obu (lub przy błędach) – zapisujemy rekord do arkusza "servers"
              z application name = "External companies".
       - Dla obiektów typu group:
-           * Rekurencyjnie przetwarza wszystkich członków (<member>).
-           * Zbiera numery członków (dla zagnieżdżonych grup – tylko ich id).
-           * Zapisuje rekord grupy do arkusza 'servers' (application name = "External companies")
-             z details ustawionym na "group" i zwraca przypisany numer.
+           * Rekurencyjnie przetwarzamy wszystkich członków (<member>),
+             zbierając ich przypisane numery.
+           * Zapisujemy rekord grupy do arkusza "servers" z details = "group" i application name = "External companies".
     """
     global next_server_id, server_id_by_obj, server_details_to_id
 
-    # Pobierz rozstrzygnięte dane obiektu (details)
     net_obj = get_network_object_by_id(obj_id, securetrack_base, username, password)
     if net_obj is None:
         return None
@@ -160,7 +155,7 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
     if details_value is None:
         return None
 
-    # Jeśli obiekt o tych danych już istnieje, zwracamy jego numer
+    # Jeśli obiekt o tych rozstrzygniętych danych już istnieje, zwracamy jego numer
     if details_value in server_details_to_id:
         return server_details_to_id[details_value]
 
@@ -183,7 +178,7 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
         next_server_id += 1
         record = {
             "id": assigned_id,
-            "name": obj_name,  # dla grup nazwa to nazwa grupy
+            "name": obj_name,
             "details": "group",
             "comment": "",
             "member id": ", ".join(member_ids),
@@ -199,12 +194,11 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
         next_server_id += 1
         server_id_by_obj[obj_id] = assigned_id
 
-        # Ustalanie wartości pól rekordu
-        # Dla obiektów niebędących grupą: jeśli obiekt posiada adres IP, w polu name zapisujemy nazwę,
-        # a w details – rozstrzygnięty adres. Jeśli nie, w name zapisujemy same rozstrzygnięte dane.
+        # Ustalanie wartości pól rekordu:
+        # Jeśli obiekt posiada adres IP, w polu name zapisujemy nazwę z <name>,
+        # a w details – rozstrzygnięty adres. W przeciwnym razie zapisujemy same rozstrzygnięte dane.
         rec_name = obj_name if obj_name and re.search(r'\d+\.\d+\.\d+\.\d+', details_value) else details_value
         rec_details = details_value if re.search(r'\d+\.\d+\.\d+\.\d+', details_value) else ""
-
         record = {
             "id": assigned_id,
             "name": rec_name,
@@ -213,7 +207,8 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
             "member id": "",
             "application name": "External companies"
         }
-        # Sprawdzamy najpierw w SecureApp_CMDB, a potem w SecureApp_NAT.
+        # Sprawdzamy najpierw w SecureApp_CMDB; jeśli tam znaleziono, nie dodajemy rekordu,
+        # w przeciwnym razie sprawdzamy w SecureApp_NAT
         if ip_exists_in_app(details_value, secureapp_cmdb, username, password):
             server_details_to_id[details_value] = assigned_id
             return assigned_id
@@ -225,6 +220,19 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
             server_details_to_id[details_value] = assigned_id
             add_example(record, type_val)
             return assigned_id
+
+def process_rule_networks(rule_elem, securetrack_base, username, password, secureapp_cmdb, secureapp_nat, field):
+    """
+    Dla danego elementu reguły (rule_elem) przetwarza obiekt sieciowy z pola field,
+    gdzie field to np. "dst_network" lub "src_network".
+    Jeśli element o podanej nazwie istnieje, pobiera jego <id> i wywołuje process_object.
+    """
+    net_elem = rule_elem.find(field)
+    if net_elem is not None:
+        id_elem = net_elem.find('id')
+        if id_elem is not None and id_elem.text:
+            obj_id = id_elem.text.strip()
+            process_object(obj_id, securetrack_base, username, password, secureapp_cmdb, secureapp_nat)
 
 def get_examples_by_type(securetrack_base, username, password):
     """
@@ -311,18 +319,27 @@ def main():
     servers_sheet = wb["servers"]
     current_row = 4  # Zaczynamy zapisywać od wiersza 4
 
-    # Pobieramy wszystkie obiekty sieciowe z API SecureTrack
+    # Pobieramy wszystkie obiekty sieciowe z API SecureTrack (pełny zbiór)
     url = f"{securetrack_base}/network_objects/"
     resp = requests.get(url, auth=(username, password), verify=False)
     resp.raise_for_status()
     xml_root = ET.fromstring(resp.content)
 
-    # Przetwarzamy wszystkie obiekty (sprawdzamy po details, by nie dodawać duplikatów)
+    # Przetwarzamy wszystkie obiekty (sprawdzamy po details, aby nie dodawać duplikatów)
     for net_obj in xml_root.findall('.//network_object'):
         obj_id_elem = net_obj.find('id')
         if obj_id_elem is not None and obj_id_elem.text:
             obj_id = obj_id_elem.text.strip()
             process_object(obj_id, securetrack_base, username, password, secureapp_cmdb, secureapp_nat)
+
+    # Dodatkowo, pobieramy reguły z API (z endpointu /rules) i przetwarzamy obiekty z pola src_network
+    rules_url = f"{securetrack_base}/rules"
+    rules_resp = requests.get(rules_url, auth=(username, password), verify=False)
+    rules_resp.raise_for_status()
+    rules_root = ET.fromstring(rules_resp.content)
+    for rule in rules_root.findall('rule'):
+        process_rule_networks(rule, securetrack_base, username, password, secureapp_cmdb, secureapp_nat, "src_network")
+        # Dla uzupełnienia – można też przetwarzać dst_network, ale jeśli już to mamy w pełnym zbiorze, to nie będzie duplikatów
 
     # Pobieramy przykłady (po dwa dla każdego typu) z wszystkich obiektów
     examples = get_examples_by_type(securetrack_base, username, password)
