@@ -15,7 +15,7 @@ def main():
     securetrack_base = tufin_config['securetrack_test_s2-d-sv-prod-sms']
     username = tufin_config['username']
     password = tufin_config['password']
-    secureapp_cmdb = tufin_config['secureapp_CMBD']
+    secureapp_cmdb = tufin_config['secureapp_CMDB']
     secureapp_nat = tufin_config['secureapp_NAT']
 
     # Pobranie reguł z API SecureTrack
@@ -32,7 +32,8 @@ def main():
         resp = requests.get(network_obj_url, auth=(username, password), verify=False)
         resp.raise_for_status()
         data = resp.json()
-        # Zakładamy strukturę odpowiedzi: { "network_objects": { "network_object": [ { "ip": "10.99.31.157", ... } ] } }
+        # Zakładamy strukturę odpowiedzi np.:
+        # { "network_objects": { "network_object": [ { "ip": "10.99.31.157", ... } ] } }
         net_obj = data.get('network_object') or data.get('network_objects', {}).get('network_object')
         if isinstance(net_obj, list) and net_obj:
             return net_obj[0].get('ip')
@@ -40,18 +41,8 @@ def main():
             return net_obj.get('ip')
         return None
 
-    # Funkcja sprawdzająca, czy dany adres IP występuje w określonym endpointzie SecureApp
-    def ip_exists_in_app(ip, endpoint):
-        search_url = f"{endpoint}/search"
-        params = {"ip": ip}
-        resp = requests.get(search_url, params=params, verify=False)
-        resp.raise_for_status()
-        results = resp.json()
-        return bool(results)
-
-    cmdb_count = 0
-    nat_count = 0
-
+    ip_addresses = []
+    
     # Iteracja po wszystkich regułach – każda obecność elementu <rule> oznacza nową regułę
     for rule in root.findall('rule'):
         dst_network = rule.find('./binding/dst_network')
@@ -67,13 +58,13 @@ def main():
         if not ip:
             continue
 
-        if ip_exists_in_app(ip, secureapp_cmdb):
-            cmdb_count += 1
-        if ip_exists_in_app(ip, secureapp_nat):
-            nat_count += 1
+        ip_addresses.append(ip)
+        if len(ip_addresses) >= 10:
+            break
 
-    print(f"Łącznie znaleziono adresów w SecureApp_CMDB: {cmdb_count}")
-    print(f"Łącznie znaleziono adresów w SecureApp_NAT: {nat_count}")
+    # Wyświetlenie 10 pierwszych znalezionych adresów IP
+    for idx, ip in enumerate(ip_addresses, start=1):
+        print(f"{idx}. {ip}")
 
 if __name__ == "__main__":
     main()
