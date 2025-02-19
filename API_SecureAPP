@@ -1,6 +1,10 @@
 import json
 import requests
 import xml.etree.ElementTree as ET
+import urllib3
+
+# Wyłączenie ostrzeżeń o braku weryfikacji SSL
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 def main():
     # Wczytanie konfiguracji z pliku config.json
@@ -16,7 +20,7 @@ def main():
 
     # Pobranie reguł z API SecureTrack
     rules_url = f"{securetrack_base}/rules"
-    response = requests.get(rules_url, auth=(username, password))
+    response = requests.get(rules_url, auth=(username, password), verify=False)
     response.raise_for_status()
 
     # Parsowanie otrzymanego XML do drzewa
@@ -25,7 +29,7 @@ def main():
     # Funkcja pobierająca adres IP obiektu sieciowego po danym ID
     def get_network_object_ip(network_id):
         network_obj_url = f"{securetrack_base}/network_objects/{network_id}"
-        resp = requests.get(network_obj_url, auth=(username, password))
+        resp = requests.get(network_obj_url, auth=(username, password), verify=False)
         resp.raise_for_status()
         data = resp.json()
         # Zakładamy strukturę odpowiedzi: { "network_objects": { "network_object": [ { "ip": "10.99.31.157", ... } ] } }
@@ -40,7 +44,7 @@ def main():
     def ip_exists_in_app(ip, endpoint):
         search_url = f"{endpoint}/search"
         params = {"ip": ip}
-        resp = requests.get(search_url, params=params)
+        resp = requests.get(search_url, params=params, verify=False)
         resp.raise_for_status()
         results = resp.json()
         return bool(results)
