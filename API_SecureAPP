@@ -7,9 +7,9 @@ import openpyxl
 # Wyłączenie ostrzeżeń o braku weryfikacji SSL
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-# Globalne zmienne do przypisywania id serwerom, które będziemy dodawać do arkusza "Servers"
+# Globalne zmienne do przypisywania id
 next_server_id = 3
-server_id_by_obj = {}  # mapuje id obiektu (z API) na przypisany numer w arkuszu
+server_id_by_obj = {}  # mapuje id obiektu (z API) na przypisany numer (Excel)
 servers_to_add = []    # lista rekordów do dodania do arkusza "Servers"
 
 def netmask_to_prefix(netmask):
@@ -34,12 +34,12 @@ def get_network_object_by_id(obj_id, securetrack_base, username, password):
 
 def resolve_network_object_address(net_obj_elem):
     """
-    Rozwiązuje adres obiektu na podstawie zawartości XML:
+    Rozwiązuje adres obiektu na podstawie XML:
       - Jeśli <name> to "any" lub "all" → zwraca "10.0.0.0/8"
       - Dla typu "host" → zwraca zawartość <ip>
-      - Dla typu "subnet" → zwraca "ip/prefix" (maskę konwertowaną z <netmask>)
+      - Dla typu "subnet" → zwraca "ip/prefix" (prefix liczony z <netmask>)
       - Dla typu "range" → zwraca "first_ip-last_ip"
-      - Dla typu "group" → nie rozwiązuje bezpośrednio (obsłużone rekurencyjnie)
+      - Dla typu "group" → nie rozwiązuje bezpośrednio (obsługiwane rekurencyjnie)
       - W pozostałych przypadkach → zwraca wartość <name>
     """
     name_elem = net_obj_elem.find('name')
@@ -72,37 +72,42 @@ def resolve_network_object_address(net_obj_elem):
     else:
         return name_elem.text.strip() if name_elem is not None and name_elem.text else None
 
-def ip_exists_in_app(address, endpoint):
+def ip_exists_in_app(address, endpoint, username, password):
     """
-    Sprawdza, czy dany adres (lub nazwa) występuje w SecureApp, korzystając z endpointa:
-      {endpoint}?ip={address}
-    Zakładamy, że odpowiedź to XML zawierający elementy <result>.
+    Sprawdza, czy dany adres (lub nazwa) występuje w SecureApp,
+    korzystając z endpointa: {endpoint}?ip={address} i podając autoryzację.
+    Funkcja przeszukuje odpowiedź XML – jeśli znajdzie element <ip> o wartości równiej address,
+    zwraca True.
     """
     query_url = f"{endpoint}?ip={address}"
-    resp = requests.get(query_url, verify=False)
+    resp = requests.get(query_url, auth=(username, password), verify=False)
     resp.raise_for_status()
     xml_root = ET.fromstring(resp.content)
-    results = xml_root.findall('.//result')
-    return len(results) > 0
+    for ip_elem in xml_root.findall('.//ip'):
+        if ip_elem.text and ip_elem.text.strip() == address:
+            return True
+    return False
 
 def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb, secureapp_nat):
     """
     Rekurencyjnie przetwarza obiekt sieciowy:
-      - Jeśli już przetworzony, zwraca przypisany numer id.
-      - Jeśli typ nie jest group:
+      - Jeśli obiekt już został przetworzony, zwraca przypisany numer.
+      - Dla typów innych niż group:
            * Rozwiązuje adres.
-           * Sprawdza, czy obiekt występuje w SecureApp (CMDB lub NAT).
-           * Jeśli występuje – nie dodaje rekordu (ale zapamiętuje id) i zwraca je.
-           * W przeciwnym razie – przypisuje nowy numer, dodaje rekord i zwraca numer.
-      - Jeśli typ to group:
-           * Rekurencyjnie przetwarza wszystkich członków (<member>).
-           * Dla każdego członka – jeżeli jest już w SecureApp, zwraca jego id; w przeciwnym razie, dodaje go.
-           * Następnie tworzy rekord grupy z:
-               - name: nazwa grupy (z <name>)
-               - details: "group"
-               - comment: pusty
-               - member id: lista id członków (dla zagnieżdżonych grup – tylko id tej grupy)
-           * Zwraca numer przypisany grupie.
+           * Sprawdza, czy adres występuje już w SecureApp (CMDB lub NAT).
+           * Jeśli występuje, zwraca przypisany numer (nie dodaje rekordu).
+           * W przeciwnym razie – przypisuje nowy numer, dodaje rekord do listy i zwraca numer.
+      - Dla typu group:
+           * Rekurencyjnie przetwarza wszystkie elementy <member>.
+           * Dla każdego członka, jeśli już istnieje, zwraca jego numer; w przeciwnym razie, dodaje go.
+           * Tworzy rekord grupy z:
+               - id: kolejny numer,
+               - name: nazwa grupy (z <name>),
+               - details: "group",
+               - comment: pusty,
+               - member id: lista numerów członków (oddzielona przecinkiem),
+               - application name: "External companies".
+           * Zwraca przypisany numer grupy.
     """
     global next_server_id, server_id_by_obj, servers_to_add
 
@@ -116,7 +121,6 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
     type_elem = net_obj.find('type')
     type_val = type_elem.text.strip().lower() if type_elem is not None and type_elem.text else None
 
-    # Jeśli obiekt jest grupą
     if type_val == "group":
         member_ids = []
         for member in net_obj.findall('member'):
@@ -124,11 +128,9 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
             if member_id_elem is None or not member_id_elem.text:
                 continue
             member_obj_id = member_id_elem.text.strip()
-            # Rekurencyjne przetwarzanie członka
             member_assigned_id = process_object(member_obj_id, securetrack_base, username, password, secureapp_cmdb, secureapp_nat)
             if member_assigned_id is not None:
                 member_ids.append(str(member_assigned_id))
-        # Przyjmujemy, że jeśli w grupie są inne grupy – zostaną przetworzone wcześniej
         assigned_id = next_server_id
         next_server_id += 1
         group_name_elem = net_obj.find('name')
@@ -139,34 +141,31 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
             "details": "group",
             "comment": "",
             "member id": ", ".join(member_ids),
-            "application name": ""  # Możesz uzupełnić nazwę aplikacji, jeśli jest dostępna
+            "application name": "External companies"
         }
         servers_to_add.append(record)
         server_id_by_obj[obj_id] = assigned_id
         return assigned_id
     else:
-        # Dla typów host, subnet, range, itp.
         address = resolve_network_object_address(net_obj)
         if not address:
             return None
-        # Sprawdzenie, czy adres występuje już w SecureApp (CMDB lub NAT)
-        exists_in_cmdb = ip_exists_in_app(address, secureapp_cmdb)
-        exists_in_nat = ip_exists_in_app(address, secureapp_nat)
+        exists_in_cmdb = ip_exists_in_app(address, secureapp_cmdb, username, password)
+        exists_in_nat = ip_exists_in_app(address, secureapp_nat, username, password)
         assigned_id = next_server_id
         next_server_id += 1
         server_id_by_obj[obj_id] = assigned_id
         if exists_in_cmdb or exists_in_nat:
-            # Obiekt już istnieje – nie dodajemy rekordu, ale zwracamy przypisany id
+            # Obiekt już występuje – nie dodajemy rekordu, ale przypisujemy numer
             return assigned_id
         else:
-            # Obiekt nie istnieje – dodajemy nowy rekord
             record = {
                 "id": assigned_id,
                 "name": address,
-                "details": "",  # Możesz tu umieścić typ, np. "host", "subnet" lub "range" jeśli chcesz
+                "details": "",  # Opcjonalnie: można dodać typ obiektu (host, subnet, range)
                 "comment": "",
                 "member id": "",
-                "application name": ""
+                "application name": "External companies"
             }
             servers_to_add.append(record)
             return assigned_id
@@ -174,7 +173,7 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
 def main():
     global next_server_id, server_id_by_obj, servers_to_add
 
-    # Wczytanie konfiguracji (klucze znajdują się pod "tufin")
+    # Wczytanie konfiguracji z pliku config.json (klucze pod "tufin")
     with open('config.json', 'r') as f:
         config = json.load(f)
     tufin_config = config['tufin']
@@ -189,7 +188,8 @@ def main():
     resp = requests.get(url, auth=(username, password), verify=False)
     resp.raise_for_status()
     xml_root = ET.fromstring(resp.content)
-    # Iterujemy po wszystkich <network_object> i przetwarzamy te, których jeszcze nie znamy
+
+    # Przetwarzamy każdy obiekt sieciowy (na podstawie <network_object>)
     for net_obj in xml_root.findall('.//network_object'):
         obj_id_elem = net_obj.find('id')
         if obj_id_elem is not None and obj_id_elem.text:
@@ -197,14 +197,13 @@ def main():
             if obj_id not in server_id_by_obj:
                 process_object(obj_id, securetrack_base, username, password, secureapp_cmdb, secureapp_nat)
 
-    # Teraz zapisujemy rekordy do arkusza "Servers" w pliku Excel
+    # Zapisujemy rekordy do arkusza "Servers" w pliku Excel "import_applications_template.xlsx"
     wb = openpyxl.load_workbook("import_applications_template.xlsx")
     servers_sheet = wb["Servers"]
 
-    # Zapisujemy rekordy zaczynając od wiersza 4
+    # Zapisujemy rekordy zaczynając od wiersza 4; kolejność kolumn: id, name, details, comment, member id, application name
     start_row = 4
     for record in servers_to_add:
-        # Kolejność kolumn: id, name, details, comment, member id, application name
         row_data = [
             record.get("id"),
             record.get("name"),
@@ -217,9 +216,8 @@ def main():
             servers_sheet.cell(row=start_row, column=col_index, value=value)
         start_row += 1
 
-    # Zapisujemy zmodyfikowany plik (możesz nadpisać oryginalny lub zapisać jako nowy)
     wb.save("import_applications_template_modified.xlsx")
-    print("Zapisano dane do arkusza Servers w pliku import_applications_template_modified.xlsx")
+    print("Zapisano dane do arkusza 'Servers' w pliku import_applications_template_modified.xlsx")
 
 if __name__ == '__main__':
     main()
