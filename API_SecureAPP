@@ -10,7 +10,10 @@ urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 # Globalne zmienne do przypisywania id
 next_server_id = 3
 server_id_by_obj = {}  # mapuje id obiektu (z API) na przypisany numer (Excel)
-servers_to_add = []    # lista rekordów do dodania do arkusza "Servers"
+
+# Globalne zmienne dotyczące arkusza Excel
+servers_sheet = None
+current_row = 4  # Zaczynamy zapisywać od wiersza 4
 
 def netmask_to_prefix(netmask):
     """Konwertuje maskę sieciową np. '255.255.255.0' do notacji CIDR (np. '24')."""
@@ -39,7 +42,7 @@ def resolve_network_object_address(net_obj_elem):
       - Dla typu "host" → zwraca zawartość <ip>
       - Dla typu "subnet" → zwraca "ip/prefix" (prefix liczony z <netmask>)
       - Dla typu "range" → zwraca "first_ip-last_ip"
-      - Dla typu "group" → (obsługiwane rekurencyjnie, tu nie rozwiązuje)
+      - Dla typu "group" → (obsługiwane rekurencyjnie, tutaj nie rozwiązuje)
       - W pozostałych przypadkach → zwraca wartość <name>
     """
     name_elem = net_obj_elem.find('name')
@@ -75,9 +78,9 @@ def resolve_network_object_address(net_obj_elem):
 def ip_exists_in_app(address, endpoint, username, password):
     """
     Sprawdza, czy dany adres (lub nazwa) występuje w SecureApp,
-    korzystając z endpointa: {endpoint}?ip={address} i autoryzacji.
-    Jeśli serwer zwróci 404, zwracamy False (obiekt nie istnieje).
-    W przeciwnym razie, jeżeli w odpowiedzi XML znajdziemy element <ip> o wartości address, zwracamy True.
+    korzystając z endpointa: {endpoint}?ip={address} oraz autoryzacji.
+    Jeśli serwer zwróci 404 lub wystąpią inne błędy, funkcja zwraca False,
+    co oznacza, że obiekt należy dodać do arkusza "Servers".
     """
     query_url = f"{endpoint}?ip={address}"
     try:
@@ -85,41 +88,54 @@ def ip_exists_in_app(address, endpoint, username, password):
         if resp.status_code == 404:
             return False
         resp.raise_for_status()
+        xml_root = ET.fromstring(resp.content)
+        for ip_elem in xml_root.findall('.//ip'):
+            if ip_elem.text and ip_elem.text.strip() == address:
+                return True
+        return False
     except requests.exceptions.HTTPError as e:
         if e.response.status_code == 404:
             return False
         else:
-            raise
-    xml_root = ET.fromstring(resp.content)
-    for ip_elem in xml_root.findall('.//ip'):
-        if ip_elem.text and ip_elem.text.strip() == address:
-            return True
-    return False
+            print(f"Błąd HTTP przy sprawdzaniu {address} w {endpoint}: {e}")
+            return False
+    except Exception as e:
+        print(f"Inny błąd przy sprawdzaniu {address} w {endpoint}: {e}")
+        return False
+
+def write_record_to_sheet(record):
+    """Zapisuje pojedynczy rekord do arkusza 'Servers' w bieżącym wierszu."""
+    global current_row, servers_sheet
+    # Kolejność kolumn: id, name, details, comment, member id, application name
+    row_data = [
+        record.get("id"),
+        record.get("name"),
+        record.get("details"),
+        record.get("comment"),
+        record.get("member id"),
+        record.get("application name")
+    ]
+    for col_index, value in enumerate(row_data, start=1):
+        servers_sheet.cell(row=current_row, column=col_index, value=value)
+    current_row += 1
 
 def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb, secureapp_nat):
     """
     Rekurencyjnie przetwarza obiekt sieciowy:
       - Jeśli obiekt już został przetworzony, zwraca przypisany numer.
-      - Dla typów innych niż group:
+      - Dla obiektów nie będących grupą:
            * Rozwiązuje adres.
-           * Najpierw sprawdza, czy adres występuje w SecureApp_CMDB.
-             Jeżeli tak – zwraca przypisany numer (nie dodaje rekordu).
-           * Jeśli nie – sprawdza SecureApp_NAT.
-             Jeśli znaleziony – zwraca przypisany numer.
-           * Jeśli w obu (CMDB i NAT) otrzymamy 404, obiekt dodawany jest do arkusza.
-      - Dla typu group:
-           * Rekurencyjnie przetwarza wszystkie elementy <member>.
+           * Sprawdza najpierw w SecureApp_CMDB – jeśli tam jest, zwraca numer.
+           * W przeciwnym razie sprawdza w SecureApp_NAT.
+           * Jeśli w obu (lub przy błędach) nie ma – zapisuje rekord do arkusza 'Servers'
+             z polem application name = "External companies".
+      - Dla obiektów typu group:
+           * Rekurencyjnie przetwarza wszystkich członków (<member>).
            * Zbiera numery członków (dla zagnieżdżonych grup – tylko ich id).
-           * Tworzy rekord grupy, przypisując:
-               - id: kolejny numer,
-               - name: nazwę grupy,
-               - details: "group",
-               - comment: pusty,
-               - member id: listę numerów członków oddzielonych przecinkiem,
-               - application name: "External companies".
-           * Zwraca przypisany numer grupy.
+           * Zapisuje rekord grupy do arkusza 'Servers' (application name = "External companies")
+             i zwraca przypisany numer.
     """
-    global next_server_id, server_id_by_obj, servers_to_add
+    global next_server_id, server_id_by_obj
 
     if obj_id in server_id_by_obj:
         return server_id_by_obj[obj_id]
@@ -153,7 +169,7 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
             "member id": ", ".join(member_ids),
             "application name": "External companies"
         }
-        servers_to_add.append(record)
+        write_record_to_sheet(record)
         server_id_by_obj[obj_id] = assigned_id
         return assigned_id
     else:
@@ -164,7 +180,7 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
         next_server_id += 1
         server_id_by_obj[obj_id] = assigned_id
 
-        # Najpierw sprawdzamy w CMDB; jeśli znaleziono, nie sprawdzamy NAT
+        # Najpierw sprawdzamy w SecureApp_CMDB; jeśli tam znaleziono, nie sprawdzamy NAT
         if ip_exists_in_app(address, secureapp_cmdb, username, password):
             return assigned_id
         elif ip_exists_in_app(address, secureapp_nat, username, password):
@@ -173,16 +189,16 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
             record = {
                 "id": assigned_id,
                 "name": address,
-                "details": "",  # opcjonalnie: możesz dodać typ obiektu (host, subnet, range)
+                "details": "",  # opcjonalnie: typ obiektu (host, subnet, range)
                 "comment": "",
                 "member id": "",
                 "application name": "External companies"
             }
-            servers_to_add.append(record)
+            write_record_to_sheet(record)
             return assigned_id
 
 def main():
-    global next_server_id, server_id_by_obj, servers_to_add
+    global servers_sheet, current_row
 
     # Wczytanie konfiguracji z pliku config.json (klucze pod "tufin")
     with open('config.json', 'r') as f:
@@ -193,6 +209,12 @@ def main():
     password = tufin_config['password']
     secureapp_cmdb = tufin_config['secureapp_CMDB']
     secureapp_nat = tufin_config['secureapp_NAT']
+
+    # Otwieramy plik Excel i wybieramy arkusz "Servers"
+    wb = openpyxl.load_workbook("import_applications_template.xlsx")
+    servers_sheet = wb["Servers"]
+    # Ustawiamy globalny current_row (zaczynamy od 4)
+    current_row = 4
 
     # Pobieramy wszystkie obiekty sieciowe z API SecureTrack
     url = f"{securetrack_base}/network_objects/"
@@ -208,27 +230,8 @@ def main():
             if obj_id not in server_id_by_obj:
                 process_object(obj_id, securetrack_base, username, password, secureapp_cmdb, secureapp_nat)
 
-    # Zapisujemy rekordy do arkusza "Servers" w pliku Excel "import_applications_template.xlsx"
-    wb = openpyxl.load_workbook("import_applications_template.xlsx")
-    servers_sheet = wb["Servers"]
-
-    # Zapisujemy rekordy zaczynając od wiersza 4; kolejność kolumn: id, name, details, comment, member id, application name
-    start_row = 4
-    for record in servers_to_add:
-        row_data = [
-            record.get("id"),
-            record.get("name"),
-            record.get("details"),
-            record.get("comment"),
-            record.get("member id"),
-            record.get("application name")
-        ]
-        for col_index, value in enumerate(row_data, start=1):
-            servers_sheet.cell(row=start_row, column=col_index, value=value)
-        start_row += 1
-
     wb.save("import_applications_template_modified.xlsx")
-    print("Zapisano dane do arkusza 'Servers' w pliku import_applications_template_modified.xlsx")
+    print("Zaktualizowano arkusz 'Servers' w pliku import_applications_template_modified.xlsx")
 
 if __name__ == '__main__':
     main()
