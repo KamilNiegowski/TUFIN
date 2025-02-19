@@ -7,7 +7,7 @@ import urllib3
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 def main():
-    # Wczytanie konfiguracji z pliku config.json
+    # Wczytanie konfiguracji z pliku config.json, klucze znajdują się pod 'tufin'
     with open('config.json', 'r') as f:
         config = json.load(f)
 
@@ -26,25 +26,49 @@ def main():
     # Parsowanie otrzymanego XML do drzewa
     root = ET.fromstring(response.content)
 
-    # Funkcja pobierająca adres IP obiektu sieciowego po danym ID
+    # Funkcja pobierająca adres IP obiektu sieciowego dla danego ID,
+    # zakładając, że odpowiedź jest w formacie XML o strukturze:
+    # <network_objects>
+    #     <network_object>
+    #         <id>...</id>
+    #         <ip>10.99.31.157</ip>
+    #         ...
+    #     </network_object>
+    # </network_objects>
     def get_network_object_ip(network_id):
         network_obj_url = f"{securetrack_base}/network_objects/{network_id}"
         resp = requests.get(network_obj_url, auth=(username, password), verify=False)
         resp.raise_for_status()
-        data = resp.json()
-        # Zakładamy, że odpowiedź ma strukturę podobną do:
-        # { "network_objects": { "network_object": [ { "ip": "10.99.31.157", ... } ] } }
-        net_obj = data.get('network_object') or data.get('network_objects', {}).get('network_object')
-        if isinstance(net_obj, list) and net_obj:
-            return net_obj[0].get('ip')
-        elif isinstance(net_obj, dict):
-            return net_obj.get('ip')
+        xml_root = ET.fromstring(resp.content)
+        # Szukamy elementu <network_object>
+        network_object_elem = xml_root.find('network_object')
+        if network_object_elem is None:
+            # Jeśli nie znajdziemy bezpośrednio, szukamy gdziekolwiek w drzewie
+            network_object_elem = xml_root.find('.//network_object')
+        if network_object_elem is not None:
+            ip_elem = network_object_elem.find('ip')
+            if ip_elem is not None and ip_elem.text:
+                return ip_elem.text.strip()
         return None
+
+    # Funkcja sprawdzająca, czy dany adres IP występuje w danym endpointzie SecureApp,
+    # wykorzystując endpoint w formie: {endpoint}?ip={IP}
+    # Zakładamy, że odpowiedź to XML o strukturze:
+    # <results>
+    #   <result> ... </result>
+    #   ...
+    # </results>
+    def ip_exists_in_app(ip, endpoint):
+        query_url = f"{endpoint}?ip={ip}"
+        resp = requests.get(query_url, verify=False)
+        resp.raise_for_status()
+        xml_root = ET.fromstring(resp.content)
+        results = xml_root.findall('.//result')
+        return len(results) > 0
 
     ip_addresses = []
 
-    # Iteracja po regułach – zakładamy, że każda obecność elementu <rule> oznacza nową regułę,
-    # a element <dst_network> znajduje się bezpośrednio wewnątrz <rule>
+    # Iteracja po regułach - zakładamy, że każda reguła zawiera bezpośrednio element <dst_network>
     for rule in root.findall('rule'):
         dst_network = rule.find('dst_network')
         if dst_network is None:
