@@ -6,8 +6,66 @@ import urllib3
 # Wyłączenie ostrzeżeń o braku weryfikacji SSL
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
+def netmask_to_prefix(netmask):
+    """Konwertuje maskę sieciową w formacie '255.255.255.0' do notacji CIDR, np. '/24'."""
+    parts = netmask.split('.')
+    if len(parts) != 4:
+        return None
+    # Zamiana każdej części na 8-bitowy ciąg binarny
+    binary_str = ''.join(format(int(part), '08b') for part in parts)
+    prefix_length = binary_str.count('1')
+    return str(prefix_length)
+
+def resolve_network_object_address(network_object_elem):
+    """
+    Na podstawie elementu <network_object> zwraca adres obiektu:
+      - dla host: wartość <ip>
+      - dla subnet: wartość <ip> z przeliczoną maską (<netmask> → /{prefix})
+      - dla pozostałych: wartość <name>
+    """
+    type_elem = network_object_elem.find('type')
+    type_val = type_elem.text.strip().lower() if type_elem is not None and type_elem.text else None
+
+    if type_val == "host":
+        ip_elem = network_object_elem.find('ip')
+        if ip_elem is not None and ip_elem.text:
+            return ip_elem.text.strip()
+        else:
+            name_elem = network_object_elem.find('name')
+            return name_elem.text.strip() if name_elem is not None and name_elem.text else None
+    elif type_val == "subnet":
+        ip_elem = network_object_elem.find('ip')
+        netmask_elem = network_object_elem.find('netmask')
+        if ip_elem is not None and ip_elem.text and netmask_elem is not None and netmask_elem.text:
+            subnet_ip = ip_elem.text.strip()
+            netmask = netmask_elem.text.strip()
+            prefix = netmask_to_prefix(netmask)
+            return f"{subnet_ip}/{prefix}" if prefix is not None else subnet_ip
+        else:
+            name_elem = network_object_elem.find('name')
+            return name_elem.text.strip() if name_elem is not None and name_elem.text else None
+    else:
+        name_elem = network_object_elem.find('name')
+        return name_elem.text.strip() if name_elem is not None and name_elem.text else None
+
+def list_all_network_object_types(securetrack_base, username, password):
+    """
+    Pobiera wszystkie obiekty sieciowe z endpointu /network_objects/ i zwraca
+    zbiór unikalnych wartości <type>.
+    """
+    url = f"{securetrack_base}/network_objects/"
+    resp = requests.get(url, auth=(username, password), verify=False)
+    resp.raise_for_status()
+    xml_root = ET.fromstring(resp.content)
+    types = set()
+    for net_obj in xml_root.findall('.//network_object'):
+        type_elem = net_obj.find('type')
+        if type_elem is not None and type_elem.text:
+            types.add(type_elem.text.strip())
+    return types
+
 def main():
-    # Wczytanie konfiguracji z pliku config.json, klucze znajdują się pod 'tufin'
+    # Wczytanie konfiguracji z pliku config.json (klucze znajdują się pod 'tufin')
     with open('config.json', 'r') as f:
         config = json.load(f)
 
@@ -22,44 +80,31 @@ def main():
     rules_url = f"{securetrack_base}/rules"
     response = requests.get(rules_url, auth=(username, password), verify=False)
     response.raise_for_status()
-
-    # Parsowanie otrzymanego XML do drzewa
     root = ET.fromstring(response.content)
 
-    # Funkcja pobierająca adres IP obiektu sieciowego dla danego ID,
-    # zakładając, że odpowiedź jest w formacie XML o strukturze:
-    # <network_objects>
-    #     <network_object>
-    #         <id>...</id>
-    #         <ip>10.99.31.157</ip>
-    #         ...
-    #     </network_object>
-    # </network_objects>
-    def get_network_object_ip(network_id):
-        network_obj_url = f"{securetrack_base}/network_objects/{network_id}"
-        resp = requests.get(network_obj_url, auth=(username, password), verify=False)
+    def get_network_object_address(network_id):
+        """
+        Dla danego ID obiektu sieciowego pobiera dane z endpointu /network_objects/{ID}
+        i zwraca adres wg reguły (resolve_network_object_address).
+        """
+        url = f"{securetrack_base}/network_objects/{network_id}"
+        resp = requests.get(url, auth=(username, password), verify=False)
         resp.raise_for_status()
         xml_root = ET.fromstring(resp.content)
-        # Szukamy elementu <network_object>
-        network_object_elem = xml_root.find('network_object')
-        if network_object_elem is None:
-            # Jeśli nie znajdziemy bezpośrednio, szukamy gdziekolwiek w drzewie
-            network_object_elem = xml_root.find('.//network_object')
-        if network_object_elem is not None:
-            ip_elem = network_object_elem.find('ip')
-            if ip_elem is not None and ip_elem.text:
-                return ip_elem.text.strip()
+        net_obj = xml_root.find('network_object')
+        if net_obj is None:
+            net_obj = xml_root.find('.//network_object')
+        if net_obj is not None:
+            return resolve_network_object_address(net_obj)
         return None
 
-    # Funkcja sprawdzająca, czy dany adres IP występuje w danym endpointzie SecureApp,
-    # wykorzystując endpoint w formie: {endpoint}?ip={IP}
-    # Zakładamy, że odpowiedź to XML o strukturze:
-    # <results>
-    #   <result> ... </result>
-    #   ...
-    # </results>
-    def ip_exists_in_app(ip, endpoint):
-        query_url = f"{endpoint}?ip={ip}"
+    def ip_exists_in_app(address, endpoint):
+        """
+        Sprawdza, czy podany adres (lub pełna nazwa) występuje w SecureApp,
+        wykorzystując endpoint w formacie: {endpoint}?ip={address}
+        Zakładamy, że odpowiedź jest XML i zawiera elementy <result>.
+        """
+        query_url = f"{endpoint}?ip={address}"
         resp = requests.get(query_url, verify=False)
         resp.raise_for_status()
         xml_root = ET.fromstring(resp.content)
@@ -68,28 +113,32 @@ def main():
 
     ip_addresses = []
 
-    # Iteracja po regułach - zakładamy, że każda reguła zawiera bezpośrednio element <dst_network>
+    # Iteracja po regułach – każda reguła ma element <dst_network> bezpośrednio w <rule>
     for rule in root.findall('rule'):
         dst_network = rule.find('dst_network')
         if dst_network is None:
             continue
-
         network_id_elem = dst_network.find('id')
         if network_id_elem is None:
             continue
-
         network_id = network_id_elem.text.strip()
-        ip = get_network_object_ip(network_id)
-        if not ip:
+        address = get_network_object_address(network_id)
+        if not address:
             continue
-
-        ip_addresses.append(ip)
+        ip_addresses.append(address)
         if len(ip_addresses) >= 10:
             break
 
-    # Wyświetlenie 10 pierwszych znalezionych adresów IP
-    for idx, ip in enumerate(ip_addresses, start=1):
-        print(f"{idx}. {ip}")
+    # Wyświetlenie 10 pierwszych znalezionych adresów / nazw obiektów
+    print("Pierwsze 10 adresów/obiektów:")
+    for idx, address in enumerate(ip_addresses, start=1):
+        print(f"{idx}. {address}")
 
-if __name__ == "__main__":
+    # Opcjonalnie: wyświetlenie wszystkich występujących typów obiektów sieciowych
+    types = list_all_network_object_types(securetrack_base, username, password)
+    print("\nWszystkie typy obiektów sieciowych:")
+    for t in types:
+        print(t)
+
+if __name__ == '__main__':
     main()
