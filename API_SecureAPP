@@ -39,7 +39,7 @@ def resolve_network_object_address(net_obj_elem):
       - Dla typu "host" → zwraca zawartość <ip>
       - Dla typu "subnet" → zwraca "ip/prefix" (prefix liczony z <netmask>)
       - Dla typu "range" → zwraca "first_ip-last_ip"
-      - Dla typu "group" → nie rozwiązuje bezpośrednio (obsługiwane rekurencyjnie)
+      - Dla typu "group" → (obsługiwane rekurencyjnie, tu nie rozwiązuje)
       - W pozostałych przypadkach → zwraca wartość <name>
     """
     name_elem = net_obj_elem.find('name')
@@ -75,13 +75,21 @@ def resolve_network_object_address(net_obj_elem):
 def ip_exists_in_app(address, endpoint, username, password):
     """
     Sprawdza, czy dany adres (lub nazwa) występuje w SecureApp,
-    korzystając z endpointa: {endpoint}?ip={address} i podając autoryzację.
-    Funkcja przeszukuje odpowiedź XML – jeśli znajdzie element <ip> o wartości równiej address,
-    zwraca True.
+    korzystając z endpointa: {endpoint}?ip={address} i autoryzacji.
+    Jeśli serwer zwróci 404, zwracamy False (obiekt nie istnieje).
+    W przeciwnym razie, jeżeli w odpowiedzi XML znajdziemy element <ip> o wartości address, zwracamy True.
     """
     query_url = f"{endpoint}?ip={address}"
-    resp = requests.get(query_url, auth=(username, password), verify=False)
-    resp.raise_for_status()
+    try:
+        resp = requests.get(query_url, auth=(username, password), verify=False)
+        if resp.status_code == 404:
+            return False
+        resp.raise_for_status()
+    except requests.exceptions.HTTPError as e:
+        if e.response.status_code == 404:
+            return False
+        else:
+            raise
     xml_root = ET.fromstring(resp.content)
     for ip_elem in xml_root.findall('.//ip'):
         if ip_elem.text and ip_elem.text.strip() == address:
@@ -94,18 +102,20 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
       - Jeśli obiekt już został przetworzony, zwraca przypisany numer.
       - Dla typów innych niż group:
            * Rozwiązuje adres.
-           * Sprawdza, czy adres występuje już w SecureApp (CMDB lub NAT).
-           * Jeśli występuje, zwraca przypisany numer (nie dodaje rekordu).
-           * W przeciwnym razie – przypisuje nowy numer, dodaje rekord do listy i zwraca numer.
+           * Najpierw sprawdza, czy adres występuje w SecureApp_CMDB.
+             Jeżeli tak – zwraca przypisany numer (nie dodaje rekordu).
+           * Jeśli nie – sprawdza SecureApp_NAT.
+             Jeśli znaleziony – zwraca przypisany numer.
+           * Jeśli w obu (CMDB i NAT) otrzymamy 404, obiekt dodawany jest do arkusza.
       - Dla typu group:
            * Rekurencyjnie przetwarza wszystkie elementy <member>.
-           * Dla każdego członka, jeśli już istnieje, zwraca jego numer; w przeciwnym razie, dodaje go.
-           * Tworzy rekord grupy z:
+           * Zbiera numery członków (dla zagnieżdżonych grup – tylko ich id).
+           * Tworzy rekord grupy, przypisując:
                - id: kolejny numer,
-               - name: nazwa grupy (z <name>),
+               - name: nazwę grupy,
                - details: "group",
                - comment: pusty,
-               - member id: lista numerów członków (oddzielona przecinkiem),
+               - member id: listę numerów członków oddzielonych przecinkiem,
                - application name: "External companies".
            * Zwraca przypisany numer grupy.
     """
@@ -150,19 +160,20 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
         address = resolve_network_object_address(net_obj)
         if not address:
             return None
-        exists_in_cmdb = ip_exists_in_app(address, secureapp_cmdb, username, password)
-        exists_in_nat = ip_exists_in_app(address, secureapp_nat, username, password)
         assigned_id = next_server_id
         next_server_id += 1
         server_id_by_obj[obj_id] = assigned_id
-        if exists_in_cmdb or exists_in_nat:
-            # Obiekt już występuje – nie dodajemy rekordu, ale przypisujemy numer
+
+        # Najpierw sprawdzamy w CMDB; jeśli znaleziono, nie sprawdzamy NAT
+        if ip_exists_in_app(address, secureapp_cmdb, username, password):
+            return assigned_id
+        elif ip_exists_in_app(address, secureapp_nat, username, password):
             return assigned_id
         else:
             record = {
                 "id": assigned_id,
                 "name": address,
-                "details": "",  # Opcjonalnie: można dodać typ obiektu (host, subnet, range)
+                "details": "",  # opcjonalnie: możesz dodać typ obiektu (host, subnet, range)
                 "comment": "",
                 "member id": "",
                 "application name": "External companies"
