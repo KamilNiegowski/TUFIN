@@ -18,7 +18,7 @@ def main():
     secureapp_cmdb = tufin_config['secureapp_CMDB']
     secureapp_nat = tufin_config['secureapp_NAT']
 
-    # Pobranie reguł z API SecureTrack
+    # Pobranie reguł z API SecureTrack (endpoint: securetrack_base + "/rules")
     rules_url = f"{securetrack_base}/rules"
     response = requests.get(rules_url, auth=(username, password), verify=False)
     response.raise_for_status()
@@ -32,7 +32,7 @@ def main():
         resp = requests.get(network_obj_url, auth=(username, password), verify=False)
         resp.raise_for_status()
         data = resp.json()
-        # Zakładamy strukturę odpowiedzi np.:
+        # Zakładamy, że odpowiedź ma strukturę podobną do:
         # { "network_objects": { "network_object": [ { "ip": "10.99.31.157", ... } ] } }
         net_obj = data.get('network_object') or data.get('network_objects', {}).get('network_object')
         if isinstance(net_obj, list) and net_obj:
@@ -42,10 +42,11 @@ def main():
         return None
 
     ip_addresses = []
-    
-    # Iteracja po wszystkich regułach – każda obecność elementu <rule> oznacza nową regułę
+
+    # Iteracja po regułach – zakładamy, że każda obecność elementu <rule> oznacza nową regułę,
+    # a element <dst_network> znajduje się bezpośrednio wewnątrz <rule>
     for rule in root.findall('rule'):
-        dst_network = rule.find('./binding/dst_network')
+        dst_network = rule.find('dst_network')
         if dst_network is None:
             continue
 
