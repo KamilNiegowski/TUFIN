@@ -7,7 +7,7 @@ import urllib3
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 def netmask_to_prefix(netmask):
-    """Konwertuje maskę sieciową w formacie '255.255.255.0' do notacji CIDR, np. '24'."""
+    """Konwertuje maskę sieciową w formacie '255.255.255.0' do notacji CIDR (np. '24')."""
     parts = netmask.split('.')
     if len(parts) != 4:
         return None
@@ -15,80 +15,8 @@ def netmask_to_prefix(netmask):
     prefix_length = binary_str.count('1')
     return str(prefix_length)
 
-def resolve_network_object_address(network_object_elem):
-    """
-    Na podstawie elementu <network_object> zwraca adres obiektu:
-      - Jeśli <name> ma wartość "Any", zwraca "10.0.0.0/8".
-      - Dla host: zwraca zawartość <ip>.
-      - Dla subnet: zwraca wartość <ip> z przeliczoną maską (<netmask> → /{prefix}).
-      - W pozostałych przypadkach zwraca wartość <name>.
-    """
-    name_elem = network_object_elem.find('name')
-    if name_elem is not None and name_elem.text and name_elem.text.strip().lower() == "any":
-        return "10.0.0.0/8"
-
-    type_elem = network_object_elem.find('type')
-    type_val = type_elem.text.strip().lower() if type_elem is not None and type_elem.text else None
-
-    if type_val == "host":
-        ip_elem = network_object_elem.find('ip')
-        if ip_elem is not None and ip_elem.text:
-            return ip_elem.text.strip()
-        else:
-            return name_elem.text.strip() if name_elem is not None and name_elem.text else None
-    elif type_val == "subnet":
-        ip_elem = network_object_elem.find('ip')
-        netmask_elem = network_object_elem.find('netmask')
-        if ip_elem is not None and ip_elem.text and netmask_elem is not None and netmask_elem.text:
-            subnet_ip = ip_elem.text.strip()
-            netmask = netmask_elem.text.strip()
-            prefix = netmask_to_prefix(netmask)
-            return f"{subnet_ip}/{prefix}" if prefix is not None else subnet_ip
-        else:
-            return name_elem.text.strip() if name_elem is not None and name_elem.text else None
-    else:
-        return name_elem.text.strip() if name_elem is not None and name_elem.text else None
-
-def list_all_network_object_types(securetrack_base, username, password):
-    """
-    Pobiera wszystkie obiekty sieciowe z endpointu /network_objects/ i zwraca
-    zbiór unikalnych wartości <type>.
-    """
-    url = f"{securetrack_base}/network_objects/"
-    resp = requests.get(url, auth=(username, password), verify=False)
-    resp.raise_for_status()
-    xml_root = ET.fromstring(resp.content)
-    types = set()
-    for net_obj in xml_root.findall('.//network_object'):
-        type_elem = net_obj.find('type')
-        if type_elem is not None and type_elem.text:
-            types.add(type_elem.text.strip().lower())
-    return types
-
-def get_examples_by_type(securetrack_base, username, password):
-    """
-    Pobiera wszystkie obiekty sieciowe z endpointu /network_objects/ i
-    dla każdego typu zbiera do dwóch przykładów (adres lub nazwa) wg. resolve_network_object_address.
-    Zwraca słownik, w którym kluczem jest typ, a wartością lista przykładów.
-    """
-    url = f"{securetrack_base}/network_objects/"
-    resp = requests.get(url, auth=(username, password), verify=False)
-    resp.raise_for_status()
-    xml_root = ET.fromstring(resp.content)
-    examples = {}
-    for net_obj in xml_root.findall('.//network_object'):
-        type_elem = net_obj.find('type')
-        t = type_elem.text.strip().lower() if type_elem is not None and type_elem.text else "unknown"
-        address = resolve_network_object_address(net_obj)
-        if address:
-            if t not in examples:
-                examples[t] = []
-            if len(examples[t]) < 2:
-                examples[t].append(address)
-    return examples
-
 def main():
-    # Wczytanie konfiguracji z pliku config.json (klucze znajdują się pod 'tufin')
+    # Wczytanie konfiguracji z pliku config.json (klucze pod "tufin")
     with open('config.json', 'r') as f:
         config = json.load(f)
 
@@ -99,34 +27,91 @@ def main():
     secureapp_cmdb = tufin_config['secureapp_CMDB']
     secureapp_nat = tufin_config['secureapp_NAT']
 
-    # Pobranie reguł z API SecureTrack (endpoint: securetrack_base + "/rules")
-    rules_url = f"{securetrack_base}/rules"
-    response = requests.get(rules_url, auth=(username, password), verify=False)
-    response.raise_for_status()
-    root = ET.fromstring(response.content)
-
-    def get_network_object_address(network_id):
-        """
-        Dla danego ID obiektu sieciowego pobiera dane z endpointu /network_objects/{ID}
-        i zwraca adres wg funkcji resolve_network_object_address.
-        """
-        url = f"{securetrack_base}/network_objects/{network_id}"
+    # Funkcja pobierająca obiekt sieciowy po ID – zwraca element XML <network_object>
+    def get_network_object_by_id(obj_id):
+        url = f"{securetrack_base}/network_objects/{obj_id}"
         resp = requests.get(url, auth=(username, password), verify=False)
         resp.raise_for_status()
         xml_root = ET.fromstring(resp.content)
         net_obj = xml_root.find('network_object')
         if net_obj is None:
             net_obj = xml_root.find('.//network_object')
+        return net_obj
+
+    # Funkcja rekurencyjna rozwiązująca adres obiektu sieciowego
+    def resolve_network_object_address(net_obj_elem):
+        """
+        Na podstawie elementu <network_object> zwraca adres według zasad:
+          - Jeśli wartość <name> to "any" lub "all" → "10.0.0.0/8".
+          - Dla typu "host" → zwraca zawartość <ip>.
+          - Dla typu "subnet" → zwraca wartość <ip> z przeliczoną maską (pole <netmask> → /{prefix}).
+          - Dla typu "range" → zwraca "{first_ip}-{last_ip}".
+          - Dla typu "group" → przeszukuje każdy element <member> (rekurencyjnie, jeżeli pojawi się grupa wewnętrzna) i łączy wyniki,
+            przy czym dla każdego <member> sprawdza, czy w zwróconym obiekcie pole <id> odpowiada szukanemu ID.
+          - W pozostałych przypadkach zwraca wartość <name>.
+        """
+        # Jeśli <name> to "any" lub "all"
+        name_elem = net_obj_elem.find('name')
+        if name_elem is not None and name_elem.text and name_elem.text.strip().lower() in ("any", "all"):
+            return "10.0.0.0/8"
+
+        type_elem = net_obj_elem.find('type')
+        type_val = type_elem.text.strip().lower() if type_elem is not None and type_elem.text else None
+
+        if type_val == "host":
+            ip_elem = net_obj_elem.find('ip')
+            if ip_elem is not None and ip_elem.text:
+                return ip_elem.text.strip()
+            return name_elem.text.strip() if name_elem is not None and name_elem.text else None
+        elif type_val == "subnet":
+            ip_elem = net_obj_elem.find('ip')
+            netmask_elem = net_obj_elem.find('netmask')
+            if ip_elem is not None and ip_elem.text and netmask_elem is not None and netmask_elem.text:
+                subnet_ip = ip_elem.text.strip()
+                netmask = netmask_elem.text.strip()
+                prefix = netmask_to_prefix(netmask)
+                return f"{subnet_ip}/{prefix}" if prefix is not None else subnet_ip
+            return name_elem.text.strip() if name_elem is not None and name_elem.text else None
+        elif type_val == "range":
+            first_ip_elem = net_obj_elem.find('first_ip')
+            last_ip_elem = net_obj_elem.find('last_ip')
+            if first_ip_elem is not None and first_ip_elem.text and last_ip_elem is not None and last_ip_elem.text:
+                return f"{first_ip_elem.text.strip()}-{last_ip_elem.text.strip()}"
+            return None
+        elif type_val == "group":
+            # Przetwarzamy rekurencyjnie każdy element <member>
+            members = net_obj_elem.findall('member')
+            resolved_members = []
+            for member in members:
+                member_id_elem = member.find('id')
+                if member_id_elem is None or not member_id_elem.text:
+                    continue
+                member_id = member_id_elem.text.strip()
+                member_obj = get_network_object_by_id(member_id)
+                if member_obj is None:
+                    continue
+                # Weryfikacja: czy w zwróconym obiekcie <id> jest dokładnie szukane ID
+                obj_id_elem = member_obj.find('id')
+                if obj_id_elem is None or obj_id_elem.text.strip() != member_id:
+                    continue
+                resolved = resolve_network_object_address(member_obj)
+                if resolved:
+                    resolved_members.append(resolved)
+            # Łączymy wyniki przecinkiem – możesz zmienić format łączenia według potrzeb
+            return ", ".join(resolved_members) if resolved_members else None
+        else:
+            return name_elem.text.strip() if name_elem is not None and name_elem.text else None
+
+    # Funkcja pobierająca adres obiektu sieciowego dla danego ID, wykorzystując powyższą rekurencyjną funkcję
+    def get_network_object_address(network_id):
+        net_obj = get_network_object_by_id(network_id)
         if net_obj is not None:
             return resolve_network_object_address(net_obj)
         return None
 
+    # Funkcja sprawdzająca, czy dany adres (lub nazwa) występuje w SecureApp,
+    # wykorzystując endpoint w formacie: {endpoint}?ip={address}
     def ip_exists_in_app(address, endpoint):
-        """
-        Sprawdza, czy podany adres (lub pełna nazwa) występuje w SecureApp,
-        wykorzystując endpoint w formacie: {endpoint}?ip={address}
-        Zakładamy, że odpowiedź jest XML i zawiera elementy <result>.
-        """
         query_url = f"{endpoint}?ip={address}"
         resp = requests.get(query_url, verify=False)
         resp.raise_for_status()
@@ -134,10 +119,15 @@ def main():
         results = xml_root.findall('.//result')
         return len(results) > 0
 
-    addresses = []
+    # Przykładowo – pobranie reguł z API SecureTrack
+    rules_url = f"{securetrack_base}/rules"
+    response = requests.get(rules_url, auth=(username, password), verify=False)
+    response.raise_for_status()
+    rules_root = ET.fromstring(response.content)
 
-    # Iteracja po regułach – każda reguła ma element <dst_network> bezpośrednio w <rule>
-    for rule in root.findall('rule'):
+    addresses = []
+    # Iteracja po regułach – zakładamy, że każda reguła zawiera element <dst_network> bezpośrednio w <rule>
+    for rule in rules_root.findall('rule'):
         dst_network = rule.find('dst_network')
         if dst_network is None:
             continue
@@ -152,19 +142,48 @@ def main():
         if len(addresses) >= 10:
             break
 
-    # Wyświetlenie 10 pierwszych znalezionych adresów/obiektów z reguł
+    # Wyświetlenie 10 pierwszych wyników z reguł
     print("Pierwsze 10 adresów/obiektów z reguł:")
     for idx, address in enumerate(addresses, start=1):
         print(f"{idx}. {address}")
 
-    # Pobranie unikalnych typów obiektów sieciowych
-    types = list_all_network_object_types(securetrack_base, username, password)
+    # Dodatkowo: przykładowa funkcja pobierająca unikalne typy obiektów (bez zmian)
+    def list_all_network_object_types():
+        url = f"{securetrack_base}/network_objects/"
+        resp = requests.get(url, auth=(username, password), verify=False)
+        resp.raise_for_status()
+        xml_root = ET.fromstring(resp.content)
+        types = set()
+        for net_obj in xml_root.findall('.//network_object'):
+            type_elem = net_obj.find('type')
+            if type_elem is not None and type_elem.text:
+                types.add(type_elem.text.strip().lower())
+        return types
+
+    types = list_all_network_object_types()
     print("\nWszystkie typy obiektów sieciowych:")
     for t in types:
         print(t)
 
-    # Pobranie i wyświetlenie 2 przykładów dla każdego typu
-    examples = get_examples_by_type(securetrack_base, username, password)
+    # Funkcja zbierająca po 2 przykłady dla każdego typu
+    def get_examples_by_type():
+        url = f"{securetrack_base}/network_objects/"
+        resp = requests.get(url, auth=(username, password), verify=False)
+        resp.raise_for_status()
+        xml_root = ET.fromstring(resp.content)
+        examples = {}
+        for net_obj in xml_root.findall('.//network_object'):
+            type_elem = net_obj.find('type')
+            t = type_elem.text.strip().lower() if type_elem is not None and type_elem.text else "unknown"
+            address = resolve_network_object_address(net_obj)
+            if address:
+                if t not in examples:
+                    examples[t] = []
+                if len(examples[t]) < 2:
+                    examples[t].append(address)
+        return examples
+
+    examples = get_examples_by_type()
     print("\nPrzykłady (po 2 dla każdego typu):")
     for t, ex_list in examples.items():
         print(f"Typ: {t}")
