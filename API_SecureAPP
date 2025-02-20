@@ -9,7 +9,7 @@ import sys
 # Wyłączenie ostrzeżeń o braku weryfikacji SSL
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-# Globalne zmienne do nadawania ID (tylko dla rekordów dodawanych do arkusza)
+# Globalne zmienne do nadawania ID (tylko dla rekordów faktycznie dodawanych do arkusza)
 servers_added_id = 3
 # Mapuje ID obiektu (z API) na przypisany numer (tylko dla dodanych rekordów)
 server_id_by_obj = {}
@@ -44,13 +44,14 @@ def resolve_network_object_address(net_obj_elem):
     """
     Rozwiązuje adres obiektu na podstawie XML:
       - Jeśli <name> ma wartość "any" lub "all" → zwraca "10.0.0.0/8"
-      - Dla typu "host" → zwraca zawartość <ip>
-      - Dla typu "subnet" → zwraca "ip/prefix" (obliczany na podstawie <netmask>)
-      - Dla typu "range" → zwraca "first_ip-last_ip"
-      - Dla typu "group" → (obsługiwane rekurencyjnie – tutaj nie rozwiązuje)
-      - W pozostałych przypadkach → zwraca wartość z <name>
+      - Dla typu "host" → zwraca zawartość <ip>; jeśli nie uda się uzyskać, zwraca pusty ciąg.
+      - Dla typu "subnet" → zwraca "ip/prefix" (prefix obliczany z <netmask>); w przypadku braku danych zwraca pusty ciąg.
+      - Dla typu "range" → zwraca "first_ip-last_ip"; jeśli nie uda się uzyskać, zwraca pusty ciąg.
+      - Dla typu "group" → tutaj nie rozwiązuje (obsługiwane rekurencyjnie).
+      - W pozostałych przypadkach → zwraca pusty ciąg.
     """
     name_elem = net_obj_elem.find('name')
+    # Jeśli nazwa to "any" lub "all", zwracamy stałą wartość
     if name_elem is not None and name_elem.text and name_elem.text.strip().lower() in ("any", "all"):
         return "10.0.0.0/8"
 
@@ -61,7 +62,7 @@ def resolve_network_object_address(net_obj_elem):
         ip_elem = net_obj_elem.find('ip')
         if ip_elem is not None and ip_elem.text:
             return ip_elem.text.strip()
-        return name_elem.text.strip() if name_elem is not None and name_elem.text else ""
+        return ""  # brak możliwości uzyskania IP
     elif type_val == "subnet":
         ip_elem = net_obj_elem.find('ip')
         netmask_elem = net_obj_elem.find('netmask')
@@ -70,7 +71,7 @@ def resolve_network_object_address(net_obj_elem):
             netmask = netmask_elem.text.strip()
             prefix = netmask_to_prefix(netmask)
             return f"{subnet_ip}/{prefix}" if prefix is not None else subnet_ip
-        return name_elem.text.strip() if name_elem is not None and name_elem.text else ""
+        return ""
     elif type_val == "range":
         first_ip_elem = net_obj_elem.find('first_ip')
         last_ip_elem = net_obj_elem.find('last_ip')
@@ -78,7 +79,7 @@ def resolve_network_object_address(net_obj_elem):
             return f"{first_ip_elem.text.strip()}-{last_ip_elem.text.strip()}"
         return ""
     else:
-        return name_elem.text.strip() if name_elem is not None and name_elem.text else "unknown"
+        return ""
 
 def ip_exists_in_app(address, endpoint, username, password):
     """
@@ -143,17 +144,18 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
         return None
 
     details_value = resolve_network_object_address(net_obj)
+    # Jeśli nie udało się uzyskać danych, pozostawiamy pole details puste
     if not details_value:
-        details_value = "unknown"
+        details_value = ""
 
-    # Sprawdzamy unikalność po details
+    # Sprawdzamy unikalność po details – nawet jeśli puste, dodajemy tylko jeden rekord dla pustej wartości
     if details_value in server_details_to_id:
         return server_details_to_id[details_value]
 
     type_elem = net_obj.find('type')
     type_val = type_elem.text.strip().lower() if type_elem is not None and type_elem.text else "unknown"
     name_elem = net_obj.find('name')
-    obj_name = name_elem.text.strip() if name_elem is not None and name_elem.text else "unknown"
+    obj_name = name_elem.text.strip() if name_elem is not None and name_elem.text else ""
 
     if type_val == "group":
         member_ids = []
@@ -178,7 +180,8 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
         return record["id"]
     else:
         rec_name = obj_name if obj_name and re.search(r'\d+\.\d+\.\d+\.\d+', details_value) else details_value
-        rec_details = details_value if re.search(r'\d+\.\d+\.\d+\.\d+', details_value) else details_value
+        # Dla obiektów niebędących grupą nie zastępujemy details wartością z name, jeśli brak danych – zostaje puste
+        rec_details = details_value
         record = {
             "name": rec_name,
             "details": rec_details,
@@ -196,7 +199,7 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
 
 def process_rule_networks(rule_elem, securetrack_base, username, password, secureapp_cmdb, secureapp_nat, field):
     """
-    Przetwarza obiekt sieciowy z pola reguły (np. "src_network" lub "dst_network").
+    Przetwarza obiekt sieciowy z danego pola reguły (np. "src_network" lub "dst_network").
     Jeśli element istnieje, pobiera jego <id> i wywołuje process_object.
     """
     net_elem = rule_elem.find(field)
