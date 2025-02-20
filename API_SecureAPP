@@ -13,7 +13,7 @@ urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 servers_added_id = 3
 # Mapuje ID obiektu (z API) na przypisany numer (tylko dla dodanych rekordów)
 server_id_by_obj = {}
-# Mapuje rozstrzygnięte dane (details) lub name obiektu na przypisany numer – gwarantuje unikalność
+# Mapuje wartość unikatową (dla obiektów z danymi w details używamy details, a dla obiektów bez danych lub gdy wartość pochodzi z <class_name> – name) na przypisany numer
 server_details_to_id = {}
 
 # Globalne zmienne dotyczące arkusza Excel
@@ -42,16 +42,19 @@ def get_network_object_by_id(obj_id, securetrack_base, username, password):
 
 def resolve_network_object_address(net_obj_elem):
     """
-    Rozwiązuje adres obiektu na podstawie XML:
-      - Jeśli <name> ma wartość "any" lub "all" → zwraca "10.0.0.0/8"
+    Rozwiązuje adres obiektu na podstawie XML.
+      - Jeśli <name> ma wartość "any" lub "all" → zwraca ("10.0.0.0/8", False)
       - Dla typu "host" → zwraca zawartość <ip> (jeśli brak, zwraca pusty ciąg)
       - Dla typu "subnet" → zwraca "ip/prefix" (obliczany na podstawie <netmask>; w razie braku danych zwraca pusty ciąg)
       - Dla typu "range" → zwraca "first_ip-last_ip" (lub pusty ciąg)
-      - Jeśli wynik jest pusty, sprawdzamy dodatkowo, czy element <class_name> ma wartość "identity_role". Jeśli tak, zwracamy tę wartość.
+      - Jeśli wynik pozostaje pusty, sprawdzamy, czy element <class_name> ma wartość "identity_role".
+        Jeśli tak – zwracamy tą wartość oraz informację, że pochodzi z pola <class_name>.
+    Zwracamy krotkę (result, from_class_name)
     """
+    obtained_from_class_name = False
     name_elem = net_obj_elem.find('name')
     if name_elem is not None and name_elem.text and name_elem.text.strip().lower() in ("any", "all"):
-        return "10.0.0.0/8"
+        return ("10.0.0.0/8", False)
 
     type_elem = net_obj_elem.find('type')
     type_val = type_elem.text.strip().lower() if type_elem is not None and type_elem.text else None
@@ -75,12 +78,13 @@ def resolve_network_object_address(net_obj_elem):
         if first_ip_elem is not None and first_ip_elem.text and last_ip_elem is not None and last_ip_elem.text:
             result = f"{first_ip_elem.text.strip()}-{last_ip_elem.text.strip()}"
 
-    # Jeśli nie uzyskano żadnej wartości, sprawdzamy pole <class_name>
+    # Jeśli nie uzyskano wartości, sprawdzamy pole <class_name>
     if result == "":
         class_name_elem = net_obj_elem.find('class_name')
         if class_name_elem is not None and class_name_elem.text and class_name_elem.text.strip().lower() == "identity_role":
             result = class_name_elem.text.strip()
-    return result
+            obtained_from_class_name = True
+    return (result, obtained_from_class_name)
 
 def ip_exists_in_app(address, endpoint, username, password):
     """
@@ -140,8 +144,9 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
             * Przetwarza rekurencyjnie wszystkich członków, zbiera ich numery.
             * Dodaje rekord grupy do arkusza "servers" z details = "group" oraz member id = lista numerów członków.
       Unikatowość:
-         - Jeżeli pole details jest puste lub obiekt ma typ "group" → unikatowość po polu name.
-         - W przeciwnym przypadku → unikatowość po polu details.
+         - Jeśli obiekt nie posiada własnych danych (czyli details było puste i ewentualnie uzupełnione z <class_name>),
+           to unikatowość sprawdzana jest po polu name.
+         - W przeciwnym przypadku – po polu details.
     """
     global servers_added_id, server_id_by_obj, server_details_to_id
 
@@ -149,9 +154,9 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
     if net_obj is None:
         return None
 
-    details_value = resolve_network_object_address(net_obj)
+    details_value, from_class_name = resolve_network_object_address(net_obj)
     if details_value is None:
-        details_value = ""  # Pozostawiamy puste, jeśli brak informacji
+        details_value = ""
 
     type_elem = net_obj.find('type')
     type_val = type_elem.text.strip().lower() if type_elem is not None and type_elem.text else "unknown"
@@ -159,8 +164,8 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
     obj_name = name_elem.text.strip() if name_elem is not None and name_elem.text else "unknown"
 
     # Ustalanie klucza unikatowości:
-    # Jeśli pole details jest puste lub obiekt ma typ group, używamy name, w przeciwnym przypadku details.
-    if details_value == "" or type_val == "group":
+    # Jeśli obiekt nie posiada oryginalnych danych (czyli details było puste) lub jest grupą, używamy name.
+    if details_value == "" or from_class_name or type_val == "group":
         unique_key = obj_name
     else:
         unique_key = details_value
