@@ -44,11 +44,10 @@ def resolve_network_object_address(net_obj_elem):
     """
     Rozwiązuje adres obiektu na podstawie XML:
       - Jeśli <name> ma wartość "any" lub "all" → zwraca "10.0.0.0/8"
-      - Dla typu "host" → zwraca zawartość <ip>
-      - Dla typu "subnet" → zwraca "ip/prefix" (obliczany na podstawie <netmask>)
-      - Dla typu "range" → zwraca "first_ip-last_ip"
-      - Dla typu "group" → (obsługiwane rekurencyjnie – tutaj nie rozwiązuje)
-      - W pozostałych przypadkach → zwraca wartość z <name>
+      - Dla typu "host" → zwraca zawartość <ip> (jeśli brak, zwraca pusty ciąg)
+      - Dla typu "subnet" → zwraca "ip/prefix" (obliczany na podstawie <netmask>; w razie braku danych zwraca pusty ciąg)
+      - Dla typu "range" → zwraca "first_ip-last_ip" (lub pusty ciąg)
+      - W pozostałych przypadkach nie następuje cofanie do <name> – zwracany jest pusty ciąg.
     """
     name_elem = net_obj_elem.find('name')
     if name_elem is not None and name_elem.text and name_elem.text.strip().lower() in ("any", "all"):
@@ -61,7 +60,7 @@ def resolve_network_object_address(net_obj_elem):
         ip_elem = net_obj_elem.find('ip')
         if ip_elem is not None and ip_elem.text:
             return ip_elem.text.strip()
-        return name_elem.text.strip() if name_elem is not None and name_elem.text else ""
+        return ""
     elif type_val == "subnet":
         ip_elem = net_obj_elem.find('ip')
         netmask_elem = net_obj_elem.find('netmask')
@@ -70,7 +69,7 @@ def resolve_network_object_address(net_obj_elem):
             netmask = netmask_elem.text.strip()
             prefix = netmask_to_prefix(netmask)
             return f"{subnet_ip}/{prefix}" if prefix is not None else subnet_ip
-        return name_elem.text.strip() if name_elem is not None and name_elem.text else ""
+        return ""
     elif type_val == "range":
         first_ip_elem = net_obj_elem.find('first_ip')
         last_ip_elem = net_obj_elem.find('last_ip')
@@ -78,7 +77,7 @@ def resolve_network_object_address(net_obj_elem):
             return f"{first_ip_elem.text.strip()}-{last_ip_elem.text.strip()}"
         return ""
     else:
-        return name_elem.text.strip() if name_elem is not None and name_elem.text else ""
+        return ""
 
 def ip_exists_in_app(address, endpoint, username, password):
     """
@@ -157,7 +156,7 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
     obj_name = name_elem.text.strip() if name_elem is not None and name_elem.text else "unknown"
 
     # Ustalanie klucza unikatowości:
-    # Jeśli pole details jest puste lub obiekt ma typ group, używamy name, w przeciwnym razie details.
+    # Jeśli pole details jest puste lub obiekt ma typ group, używamy name, w przeciwnym przypadku details.
     if details_value == "" or type_val == "group":
         unique_key = obj_name
     else:
