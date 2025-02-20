@@ -255,18 +255,6 @@ def main():
             print("Wszystkie reguły zostały przetworzone. Przechodzę do kolejnych etapów.")
             break
 
-    # Dodatkowe sprawdzenie pełnego zbioru obiektów, aby upewnić się o unikalności
-    url = f"{securetrack_base}/network_objects/"
-    resp = requests.get(url, auth=(username, password), verify=False)
-    resp.raise_for_status()
-    xml_root = ET.fromstring(resp.content)
-    for net_obj in xml_root.findall('.//network_object'):
-        obj_id_elem = net_obj.find('id')
-        if obj_id_elem is not None and obj_id_elem.text:
-            obj_id = obj_id_elem.text.strip()
-            process_object(obj_id, securetrack_base, username, password, secureapp_cmdb, secureapp_nat)
-
-    wb.save("import_applications_template_modified.xlsx")
     print("Wszystkie unikalne obiekty zostały wpisane do arkusza 'servers'.")
     print("Zaktualizowano arkusz 'servers' w pliku import_applications_template_modified.xlsx")
 
