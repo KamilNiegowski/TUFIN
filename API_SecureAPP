@@ -47,7 +47,7 @@ def resolve_network_object_address(net_obj_elem):
       - Dla typu "host" → zwraca zawartość <ip> (jeśli brak, zwraca pusty ciąg)
       - Dla typu "subnet" → zwraca "ip/prefix" (obliczany na podstawie <netmask>; w razie braku danych zwraca pusty ciąg)
       - Dla typu "range" → zwraca "first_ip-last_ip" (lub pusty ciąg)
-      - W pozostałych przypadkach nie następuje cofanie do <name> – zwracany jest pusty ciąg.
+      - Jeśli wynik jest pusty, sprawdzamy dodatkowo, czy element <class_name> ma wartość "identity_role". Jeśli tak, zwracamy tę wartość.
     """
     name_elem = net_obj_elem.find('name')
     if name_elem is not None and name_elem.text and name_elem.text.strip().lower() in ("any", "all"):
@@ -56,11 +56,11 @@ def resolve_network_object_address(net_obj_elem):
     type_elem = net_obj_elem.find('type')
     type_val = type_elem.text.strip().lower() if type_elem is not None and type_elem.text else None
 
+    result = ""
     if type_val == "host":
         ip_elem = net_obj_elem.find('ip')
         if ip_elem is not None and ip_elem.text:
-            return ip_elem.text.strip()
-        return ""
+            result = ip_elem.text.strip()
     elif type_val == "subnet":
         ip_elem = net_obj_elem.find('ip')
         netmask_elem = net_obj_elem.find('netmask')
@@ -68,16 +68,19 @@ def resolve_network_object_address(net_obj_elem):
             subnet_ip = ip_elem.text.strip()
             netmask = netmask_elem.text.strip()
             prefix = netmask_to_prefix(netmask)
-            return f"{subnet_ip}/{prefix}" if prefix is not None else subnet_ip
-        return ""
+            result = f"{subnet_ip}/{prefix}" if prefix is not None else subnet_ip
     elif type_val == "range":
         first_ip_elem = net_obj_elem.find('first_ip')
         last_ip_elem = net_obj_elem.find('last_ip')
         if first_ip_elem is not None and first_ip_elem.text and last_ip_elem is not None and last_ip_elem.text:
-            return f"{first_ip_elem.text.strip()}-{last_ip_elem.text.strip()}"
-        return ""
-    else:
-        return ""
+            result = f"{first_ip_elem.text.strip()}-{last_ip_elem.text.strip()}"
+
+    # Jeśli nie uzyskano żadnej wartości, sprawdzamy pole <class_name>
+    if result == "":
+        class_name_elem = net_obj_elem.find('class_name')
+        if class_name_elem is not None and class_name_elem.text and class_name_elem.text.strip().lower() == "identity_role":
+            result = class_name_elem.text.strip()
+    return result
 
 def ip_exists_in_app(address, endpoint, username, password):
     """
