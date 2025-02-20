@@ -14,6 +14,9 @@ next_server_id = 3
 server_id_by_obj = {}       # mapuje id obiektu (z API) na przypisany numer (Excel)
 server_details_to_id = {}   # mapuje rozstrzygnięte dane (details) obiektu na przypisany numer
 
+# Lista obiektów, których nie znaleziono w SecureApp (opcjonalnie)
+objects_not_found = []
+
 # Globalne zmienne dotyczące arkusza Excel
 servers_sheet = None
 current_row = 4  # Zaczynamy zapisywać od wiersza 4
@@ -134,19 +137,20 @@ def add_example(record, obj_type):
 def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb, secureapp_nat):
     """
     Rekurencyjnie przetwarza obiekt sieciowy:
-      - Sprawdzamy przed dodaniem (po rozstrzygniętym polu details) czy taki obiekt już istnieje.
+      - Najpierw sprawdzamy (po rozstrzygniętym polu details), czy taki obiekt już istnieje.
       - Dla obiektów niebędących grupą:
            * Jeśli obiekt posiada adres IP, w polu name zapisujemy nazwę (z <name>),
              a w details – rozstrzygnięty adres (np. adres IP, subnet lub range).
            * Sprawdzamy najpierw w SecureApp_CMDB, potem w SecureApp_NAT.
            * Jeśli obiekt nie istnieje w obu (lub przy błędach) – zapisujemy rekord do arkusza "servers"
-             z application name = "External companies" oraz dodajemy go do listy obiektów, które nie znaleziono.
+             z application name = "External companies" i zwracamy przypisany numer.
       - Dla obiektów typu group:
            * Rekurencyjnie przetwarzamy wszystkich członków (<member>),
              zbierając ich przypisane numery.
-           * Zapisujemy rekord grupy do arkusza "servers" z details ustawionym na "group" i application name = "External companies".
+           * Zapisujemy rekord grupy do arkusza "servers" z details = "group" i application name = "External companies"
+             i zwracamy przypisany numer.
     """
-    global next_server_id, server_id_by_obj, server_details_to_id
+    global next_server_id, server_id_by_obj, server_details_to_id, objects_not_found
 
     net_obj = get_network_object_by_id(obj_id, securetrack_base, username, password)
     if net_obj is None:
@@ -156,7 +160,7 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
     if details_value is None:
         return None
 
-    # Jeśli obiekt o tych rozstrzygniętych danych już istnieje, zwracamy jego numer
+    # Sprawdzamy, czy obiekt o tych rozstrzygniętych danych już istnieje (unikalność po details)
     if details_value in server_details_to_id:
         return server_details_to_id[details_value]
 
@@ -214,6 +218,7 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
         else:
             write_record_to_sheet(record)
             server_details_to_id[details_value] = assigned_id
+            objects_not_found.append(record)
             add_example(record, type_val)
             return assigned_id
 
@@ -313,7 +318,7 @@ def main():
     servers_sheet = wb["servers"]
     current_row = 4
 
-    # Pobieramy reguły z API i wyświetlamy postęp
+    # Pobieramy reguły z API i wyświetlamy postęp – przetwarzamy tylko pierwsze 1000 reguł
     rules_url = f"{securetrack_base}/rules"
     rules_resp = requests.get(rules_url, auth=(username, password), verify=False)
     rules_resp.raise_for_status()
@@ -321,13 +326,14 @@ def main():
     total_rules = int(rules_root.find('count').text) if rules_root.find('count') is not None else 0
     print(f"Łączna liczba reguł: {total_rules}")
     processed = 0
+    max_rules = 1000 if total_rules > 1000 else total_rules
     for rule in rules_root.findall('rule'):
         processed += 1
-        print(f"Przetworzono {processed} z {total_rules} reguł")
+        print(f"Przetworzono {processed} z {max_rules} reguł")
         process_rule_networks(rule, securetrack_base, username, password, secureapp_cmdb, secureapp_nat, "src_network")
         process_rule_networks(rule, securetrack_base, username, password, secureapp_cmdb, secureapp_nat, "dst_network")
-        if processed == total_rules:
-            print("Wszystkie reguły zostały przetworzone. Przechodzę do kolejnych etapów.")
+        if processed >= max_rules:
+            print("Osiągnięto limit 1000 reguł. Przechodzę do kolejnych etapów.")
             break
 
     # Pobieramy wszystkie obiekty sieciowe z API (pełny zbiór) i przetwarzamy je, aby upewnić się, że nie ma duplikatów
@@ -342,7 +348,7 @@ def main():
             process_object(obj_id, securetrack_base, username, password, secureapp_cmdb, secureapp_nat)
 
     # Na tym etapie wszystkie obiekty, których nie znaleziono w SecureApp, zostały dodane do arkusza "servers"
-    print("Obiekty, które nie znalazły się w SecureApp, zostały wpisane do arkusza 'servers'.")
+    print("Wszystkie unikalne obiekty (po sprawdzeniu po 'details') zostały wpisane do arkusza 'servers'.")
 
     # Pobieramy przykłady (po dwa dla każdego typu) z wszystkich obiektów
     examples = get_examples_by_type(securetrack_base, username, password)
