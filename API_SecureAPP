@@ -9,7 +9,7 @@ import sys
 # Wyłączenie ostrzeżeń o braku weryfikacji SSL
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-# Globalne zmienne do nadawania ID (tylko dla rekordów faktycznie dodawanych do arkusza)
+# Globalne zmienne do nadawania ID (tylko dla rekordów dodawanych do arkusza)
 servers_added_id = 3
 # Mapuje ID obiektu (z API) na przypisany numer (tylko dla dodanych rekordów)
 server_id_by_obj = {}
@@ -47,11 +47,10 @@ def resolve_network_object_address(net_obj_elem):
       - Dla typu "host" → zwraca zawartość <ip>
       - Dla typu "subnet" → zwraca "ip/prefix" (obliczany na podstawie <netmask>)
       - Dla typu "range" → zwraca "first_ip-last_ip"
-      - Dla typu "group" → (obsługiwane rekurencyjnie, tutaj nie rozwiązuje)
+      - Dla typu "group" → (obsługiwane rekurencyjnie – tutaj nie rozwiązuje)
       - W pozostałych przypadkach → zwraca wartość z <name>
     """
     name_elem = net_obj_elem.find('name')
-    # Jeśli nazwa to "any" lub "all", zwracamy stałą wartość
     if name_elem is not None and name_elem.text and name_elem.text.strip().lower() in ("any", "all"):
         return "10.0.0.0/8"
 
@@ -62,7 +61,6 @@ def resolve_network_object_address(net_obj_elem):
         ip_elem = net_obj_elem.find('ip')
         if ip_elem is not None and ip_elem.text:
             return ip_elem.text.strip()
-        # Jeśli nie ma IP, zwracamy nazwę
         return name_elem.text.strip() if name_elem is not None and name_elem.text else ""
     elif type_val == "subnet":
         ip_elem = net_obj_elem.find('ip')
@@ -80,13 +78,12 @@ def resolve_network_object_address(net_obj_elem):
             return f"{first_ip_elem.text.strip()}-{last_ip_elem.text.strip()}"
         return ""
     else:
-        # Dla nieokreślonych typów zwracamy nazwę – jeżeli jest pusta, używamy "unknown"
         return name_elem.text.strip() if name_elem is not None and name_elem.text else "unknown"
 
 def ip_exists_in_app(address, endpoint, username, password):
     """
     Sprawdza, czy dany adres (pole details) występuje w SecureApp,
-    korzystając z endpointa {endpoint}?ip={address} oraz autoryzacji.
+    korzystając z endpointa: {endpoint}?ip={address} oraz autoryzacji.
     Jeśli serwer zwraca 404 lub wystąpią inne błędy, zwraca False.
     """
     query_url = f"{endpoint}?ip={address}"
@@ -130,14 +127,14 @@ def write_record_to_sheet(record):
 def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb, secureapp_nat):
     """
     Rekurencyjnie przetwarza obiekt sieciowy:
-      - Sprawdza, czy obiekt (na podstawie pola details) już istnieje – jeśli tak, zwraca przypisany numer.
+      - Jeśli obiekt (na podstawie pola details) już istnieje, zwraca przypisany numer.
       - Dla obiektów niebędących grupą:
-            * Ustala rozstrzygnięty adres (details) oraz nazwę (name) na podstawie <name> i <ip>.
-            * Sprawdza, czy obiekt występuje w SecureApp (na podstawie details).
-            * Jeśli nie, dodaje rekord do arkusza "servers" (application name = "External companies").
+            * Ustala rozstrzygnięty adres (details) oraz nazwę (name).
+            * Jeśli obiekt nie występuje w SecureApp (sprawdzane po details),
+              dodaje rekord do arkusza "servers" (application name = "External companies").
       - Dla obiektów typu group:
             * Przetwarza rekurencyjnie wszystkich członków, zbiera ich numery.
-            * Dodaje rekord grupy do arkusza "servers" z details = "group" oraz polem member id zawierającym listę numerów członków.
+            * Dodaje rekord grupy do arkusza "servers" z details = "group" oraz member id = lista numerów członków.
     """
     global servers_added_id, server_id_by_obj, server_details_to_id
 
@@ -180,15 +177,15 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
         server_details_to_id[details_value] = record["id"]
         return record["id"]
     else:
-        rec_name = obj_name if obj_name and re.search(r'\d+\.\d+\.\d+\.\d+', details_value) else details_value
-        rec_details = details_value if re.search(r'\d+\.\d+\.\d+\.\d+', details_value) else details_value
+        rec_name = obj_name if obj_name else details_value
         record = {
             "name": rec_name,
-            "details": rec_details,
+            "details": details_value,
             "comment": "",
             "member id": "",
             "application name": "External companies"
         }
+        # Sprawdzamy, czy obiekt występuje w SecureApp (sprawdzane po details)
         if ip_exists_in_app(details_value, secureapp_cmdb, username, password) or ip_exists_in_app(details_value, secureapp_nat, username, password):
             return None
         else:
@@ -199,7 +196,7 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
 
 def process_rule_networks(rule_elem, securetrack_base, username, password, secureapp_cmdb, secureapp_nat, field):
     """
-    Przetwarza obiekt sieciowy z danego pola reguły (np. "src_network" lub "dst_network").
+    Przetwarza obiekt sieciowy z pola reguły (np. "src_network" lub "dst_network").
     Jeśli element istnieje, pobiera jego <id> i wywołuje process_object.
     """
     net_elem = rule_elem.find(field)
@@ -248,7 +245,7 @@ def main():
             print("Wszystkie reguły zostały przetworzone. Przechodzę do kolejnych etapów.")
             break
 
-    # Dodatkowe sprawdzenie – przetwarzamy pełny zbiór obiektów, aby upewnić się, że nie ma duplikatów
+    # Dodatkowe sprawdzenie pełnego zbioru obiektów, aby upewnić się o unikalności
     url = f"{securetrack_base}/network_objects/"
     resp = requests.get(url, auth=(username, password), verify=False)
     resp.raise_for_status()
@@ -260,7 +257,7 @@ def main():
             process_object(obj_id, securetrack_base, username, password, secureapp_cmdb, secureapp_nat)
 
     wb.save("import_applications_template_modified.xlsx")
-    print("Wszystkie unikalne obiekty (sprawdzone po 'details') zostały wpisane do arkusza 'servers'.")
+    print("Wszystkie unikalne obiekty zostały wpisane do arkusza 'servers'.")
     print("Zaktualizowano arkusz 'servers' w pliku import_applications_template_modified.xlsx")
 
 if __name__ == '__main__':
