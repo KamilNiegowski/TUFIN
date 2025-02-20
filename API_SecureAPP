@@ -232,17 +232,17 @@ def main():
     print(f"Łączna liczba reguł: {total_rules}")
     processed = 0
     for rule in rules_root.findall('rule'):
-    processed += 1
-    print(f"Przetworzono {processed} z {total_rules} reguł")
-    process_rule_networks(rule, securetrack_base, username, password, secureapp_cmdb, secureapp_nat, "src_network")
-    process_rule_networks(rule, securetrack_base, username, password, secureapp_cmdb, secureapp_nat, "dst_network")
-    if processed % 100 == 0:
-        wb.save("import_applications_template_modified.xlsx")
-        print(f"Zapisano dane po przetworzeniu {processed} reguł.")
-    if processed == total_rules:
-        wb.save("import_applications_template_modified.xlsx")
-        print("Wszystkie reguły zostały przetworzone. Przechodzę do kolejnych etapów.")
-        break
+        processed += 1
+        print(f"Przetworzono {processed} z {total_rules} reguł")
+        process_rule_networks(rule, securetrack_base, username, password, secureapp_cmdb, secureapp_nat, "src_network")
+        process_rule_networks(rule, securetrack_base, username, password, secureapp_cmdb, secureapp_nat, "dst_network")
+        if processed % 100 == 0:
+            wb.save("import_applications_template_modified.xlsx")
+            print(f"Zapisano dane po przetworzeniu {processed} reguł.")
+        if processed == total_rules:
+            wb.save("import_applications_template_modified.xlsx")
+            print("Wszystkie reguły zostały przetworzone. Przechodzę do kolejnych etapów.")
+            break
 
     print("Wszystkie unikalne obiekty (sprawdzone po 'details') zostały wpisane do arkusza 'servers'.")
     print("Zaktualizowano arkusz 'servers' w pliku import_applications_template_modified.xlsx")
