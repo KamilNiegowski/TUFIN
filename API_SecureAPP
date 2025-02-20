@@ -9,17 +9,18 @@ import sys
 # Wyłączenie ostrzeżeń o braku weryfikacji SSL
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-# Globalne zmienne do przypisywania ID (tylko dla rekordów dodawanych do arkusza)
-servers_added_id = 1
+# Globalne zmienne:
+# Nadawanie ID odbywa się dla rekordów dodawanych do arkusza – zaczynamy od 3
+servers_added_id = 3
 server_id_by_obj = {}       # Mapuje ID obiektu (z API) na przypisany numer (tylko dla dodanych rekordów)
-server_details_to_id = {}   # Mapuje rozstrzygnięte dane (details) obiektu na przypisany numer (tylko dla dodanych rekordów)
+server_details_to_id = {}   # Mapuje rozstrzygnięte dane (details) obiektu na przypisany numer
 
 # Globalne zmienne dotyczące arkusza Excel
 servers_sheet = None
 current_row = 4  # Zaczynamy zapisywać od wiersza 4
 
 def netmask_to_prefix(netmask):
-    """Konwertuje maskę sieciową np. '255.255.255.0' do notacji CIDR (np. '24')."""
+    """Konwertuje maskę sieciową (np. '255.255.255.0') do notacji CIDR (np. '24')."""
     parts = netmask.split('.')
     if len(parts) != 4:
         return None
@@ -28,7 +29,7 @@ def netmask_to_prefix(netmask):
     return str(prefix_length)
 
 def get_network_object_by_id(obj_id, securetrack_base, username, password):
-    """Pobiera obiekt sieciowy (element <network_object>) po jego id."""
+    """Pobiera obiekt sieciowy (element <network_object>) po jego ID."""
     url = f"{securetrack_base}/network_objects/{obj_id}"
     resp = requests.get(url, auth=(username, password), verify=False)
     resp.raise_for_status()
@@ -40,12 +41,12 @@ def get_network_object_by_id(obj_id, securetrack_base, username, password):
 
 def resolve_network_object_address(net_obj_elem):
     """
-    Rozwiązuje adres obiektu na podstawie XML:
+    Rozwiązuje adres obiektu na podstawie danych XML:
       - Jeśli <name> ma wartość "any" lub "all" → zwraca "10.0.0.0/8"
       - Dla typu "host" → zwraca zawartość <ip>
-      - Dla typu "subnet" → zwraca "ip/prefix" (prefix liczony z <netmask>)
+      - Dla typu "subnet" → zwraca "ip/prefix" (obliczany z <netmask>)
       - Dla typu "range" → zwraca "first_ip-last_ip"
-      - Dla typu "group" → (tutaj nie rozwiązuje – obsługa rekurencyjna)
+      - Dla typu "group" → nie rozwiązuje (obsługa rekurencyjna w process_object)
       - W pozostałych przypadkach → zwraca wartość z <name>
     """
     name_elem = net_obj_elem.find('name')
@@ -81,8 +82,8 @@ def resolve_network_object_address(net_obj_elem):
 def ip_exists_in_app(address, endpoint, username, password):
     """
     Sprawdza, czy dany adres (pole details) występuje w SecureApp,
-    korzystając z endpointa: {endpoint}?ip={address} oraz autoryzacji.
-    Jeśli serwer zwróci 404 lub wystąpią inne błędy, zwraca False.
+    korzystając z endpointa {endpoint}?ip={address} oraz autoryzacji.
+    Jeśli serwer zwraca 404 lub wystąpią inne błędy, zwraca False.
     """
     query_url = f"{endpoint}?ip={address}"
     try:
@@ -108,9 +109,8 @@ def ip_exists_in_app(address, endpoint, username, password):
 def write_record_to_sheet(record):
     """Zapisuje rekord do arkusza 'servers' i zwiększa licznik dodanych rekordów."""
     global current_row, servers_sheet, servers_added_id
-    # Przypisujemy rekordowi numer ID równy aktualnej wartości servers_added_id
+    # Nadanie ID – przypisujemy wartość z servers_added_id
     record["id"] = servers_added_id
-    # Zapisujemy rekord (kolumny: id, name, details, comment, member id, application name)
     row_data = [
         record.get("id"),
         record.get("name"),
@@ -122,23 +122,19 @@ def write_record_to_sheet(record):
     for col_index, value in enumerate(row_data, start=1):
         servers_sheet.cell(row=current_row, column=col_index, value=value)
     current_row += 1
-    # Zwiększamy licznik tylko przy faktycznym dodaniu rekordu
     servers_added_id += 1
-
-# Inicjujemy licznik dla rekordów dodanych do arkusza
-servers_added_id = 1
 
 def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb, secureapp_nat):
     """
-    Rekurencyjnie przetwarza obiekt sieciowy:
-      - Sprawdza, czy obiekt (na podstawie pola details) już istnieje – jeśli tak, zwraca przypisany numer.
+    Przetwarza rekurencyjnie obiekt sieciowy:
+      - Jeśli obiekt (na podstawie pola details) już istnieje, zwraca przypisany numer.
       - Dla obiektów niebędących grupą:
-            * Ustala rozstrzygnięty adres (details) oraz nazwę (name) na podstawie <name> i <ip>.
-            * Jeśli obiekt występuje w SecureApp (sprawdzane po details), nie dodaje rekordu i zwraca None.
-            * W przeciwnym razie dodaje rekord do arkusza "servers" (przydzielając ID wg. kolejności dodania) i zapisuje w mappingu.
+            * Ustala rozstrzygnięty adres (details) oraz nazwę (name).
+            * Sprawdza, czy obiekt występuje w SecureApp (po details).
+            * Jeśli nie, dodaje rekord do arkusza "servers" (z application name = "External companies").
       - Dla obiektów typu group:
-            * Rekurencyjnie przetwarza członków, zbiera ich numery (tylko te, które zostały dodane).
-            * Dodaje rekord grupy do arkusza "servers" z details = "group" i zwraca przydzielony numer.
+            * Przetwarza członków rekurencyjnie, zbiera ich numery.
+            * Dodaje rekord grupy do arkusza "servers" z details = "group" oraz member id = lista numerów członków.
     """
     global servers_added_id, server_id_by_obj, server_details_to_id
 
@@ -150,7 +146,7 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
     if details_value is None:
         return None
 
-    # Jeśli taki rekord (na podstawie details) już istnieje, zwróć przypisany numer.
+    # Sprawdzenie unikalności po details
     if details_value in server_details_to_id:
         return server_details_to_id[details_value]
 
@@ -169,7 +165,6 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
             member_assigned_id = process_object(member_obj_id, securetrack_base, username, password, secureapp_cmdb, secureapp_nat)
             if member_assigned_id is not None:
                 member_ids.append(str(member_assigned_id))
-        # Tworzymy rekord grupy
         record = {
             "name": obj_name,
             "details": "group",
@@ -178,12 +173,10 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
             "application name": "External companies"
         }
         write_record_to_sheet(record)
-        # Zapisujemy mapping – teraz record["id"] jest numerem przypisanym przez write_record_to_sheet
         server_id_by_obj[obj_id] = record["id"]
         server_details_to_id[details_value] = record["id"]
         return record["id"]
     else:
-        # Ustalanie pól rekordu dla obiektów niebędących grupą
         rec_name = obj_name if obj_name and re.search(r'\d+\.\d+\.\d+\.\d+', details_value) else details_value
         rec_details = details_value if re.search(r'\d+\.\d+\.\d+\.\d+', details_value) else ""
         record = {
@@ -193,7 +186,7 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
             "member id": "",
             "application name": "External companies"
         }
-        # Jeśli obiekt występuje w SecureApp (sprawdzane po details), NIE dodajemy go (zwracamy None)
+        # Jeśli obiekt występuje w SecureApp (sprawdzane po details) – nie dodajemy go
         if ip_exists_in_app(details_value, secureapp_cmdb, username, password) or ip_exists_in_app(details_value, secureapp_nat, username, password):
             return None
         else:
@@ -204,9 +197,8 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
 
 def process_rule_networks(rule_elem, securetrack_base, username, password, secureapp_cmdb, secureapp_nat, field):
     """
-    Dla danego elementu reguły (rule_elem) przetwarza obiekt sieciowy z pola field,
-    gdzie field to np. "src_network" lub "dst_network". Jeśli element istnieje, pobiera jego <id>
-    i wywołuje process_object.
+    Przetwarza obiekt sieciowy z danego pola reguły (np. "src_network" lub "dst_network").
+    Jeśli element istnieje, pobiera jego <id> i wywołuje process_object.
     """
     net_elem = rule_elem.find(field)
     if net_elem is not None:
@@ -216,7 +208,7 @@ def process_rule_networks(rule_elem, securetrack_base, username, password, secur
             process_object(obj_id, securetrack_base, username, password, secureapp_cmdb, secureapp_nat)
 
 def main():
-    global servers_sheet, current_row
+    global servers_sheet, current_row, servers_added_id
 
     # Wczytanie konfiguracji z pliku config.json (klucze pod "tufin")
     with open('config.json', 'r') as f:
@@ -233,7 +225,7 @@ def main():
     servers_sheet = wb["servers"]
     current_row = 4
 
-    # Pobieramy reguły z API i wyświetlamy postęp
+    # Przetwarzamy reguły z API SecureTrack i zapisujemy co 100 reguł
     rules_url = f"{securetrack_base}/rules"
     rules_resp = requests.get(rules_url, auth=(username, password), verify=False)
     rules_resp.raise_for_status()
@@ -250,10 +242,11 @@ def main():
             wb.save("import_applications_template_modified.xlsx")
             print(f"Zapisano dane po przetworzeniu {processed} reguł.")
         if processed == total_rules:
+            wb.save("import_applications_template_modified.xlsx")
             print("Wszystkie reguły zostały przetworzone. Przechodzę do kolejnych etapów.")
             break
 
-    # Pobieramy wszystkie obiekty sieciowe (pełny zbiór) i przetwarzamy je, aby upewnić się, że unikalne rekordy (po details) zostały dodane
+    # Przetwarzamy pełny zbiór obiektów z endpointu /network_objects/ – aby upewnić się o unikalności
     url = f"{securetrack_base}/network_objects/"
     resp = requests.get(url, auth=(username, password), verify=False)
     resp.raise_for_status()
@@ -265,7 +258,7 @@ def main():
             process_object(obj_id, securetrack_base, username, password, secureapp_cmdb, secureapp_nat)
 
     wb.save("import_applications_template_modified.xlsx")
-    print("Obiekty, które nie znalazły się w SecureApp, zostały wpisane do arkusza 'servers'.")
+    print("Wszystkie unikalne obiekty (na podstawie details) zostały wpisane do arkusza 'servers'.")
     print("Zaktualizowano arkusz 'servers' w pliku import_applications_template_modified.xlsx")
 
 if __name__ == '__main__':
