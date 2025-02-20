@@ -9,7 +9,7 @@ import sys
 # Wyłączenie ostrzeżeń o braku weryfikacji SSL
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-# Globalne zmienne do przypisywania id
+# Globalne zmienne do przypisywania id (kolejne wprowadzone adresy)
 next_server_id = 3
 server_id_by_obj = {}       # mapuje id obiektu (z API) na przypisany numer (Excel)
 server_details_to_id = {}   # mapuje rozstrzygnięte dane (details) obiektu na przypisany numer
@@ -65,6 +65,7 @@ def resolve_network_object_address(net_obj_elem):
         ip_elem = net_obj_elem.find('ip')
         if ip_elem is not None and ip_elem.text:
             return ip_elem.text.strip()
+        # Jeśli brak ip, to przyjmujemy wartość z name
         return name_elem.text.strip() if name_elem is not None and name_elem.text else None
     elif type_val == "subnet":
         ip_elem = net_obj_elem.find('ip')
@@ -74,6 +75,7 @@ def resolve_network_object_address(net_obj_elem):
             netmask = netmask_elem.text.strip()
             prefix = netmask_to_prefix(netmask)
             return f"{subnet_ip}/{prefix}" if prefix is not None else subnet_ip
+        # Jeśli nie ma danych o netmask, przyjmujemy wartość z name
         return name_elem.text.strip() if name_elem is not None and name_elem.text else None
     elif type_val == "range":
         first_ip_elem = net_obj_elem.find('first_ip')
@@ -137,16 +139,15 @@ def add_example(record, obj_type):
 def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb, secureapp_nat):
     """
     Rekurencyjnie przetwarza obiekt sieciowy:
-      - Najpierw sprawdzamy (po rozstrzygniętym polu details) czy taki obiekt już istnieje.
+      - Najpierw sprawdzamy (na podstawie rozstrzygniętego pola details) czy taki obiekt już istnieje.
       - Dla obiektów niebędących grupą:
-           * Jeśli obiekt posiada adres IP, w polu name zapisujemy nazwę (z <name>),
-             a w details – rozstrzygnięty adres (adres IP, subnet lub range).
+           * Jeśli obiekt posiada rozstrzygnięty adres (details), używamy go.
+             Jeśli details nie zawiera danych, przyjmujemy wartość z pola name.
            * Sprawdzamy najpierw w SecureApp_CMDB, potem w SecureApp_NAT.
-           * Jeśli obiekt nie istnieje w obu (lub przy błędach) – zapisujemy rekord do arkusza "servers"
-             z application name = "External companies" i dodajemy do słownika unikalnych rekordów.
+           * Jeśli obiekt nie istnieje w obu (lub przy wystąpieniu błędów) – zapisujemy rekord do arkusza "servers"
+             z application name = "External companies" i dodajemy go do słownika unikalnych rekordów.
       - Dla obiektów typu group:
-           * Rekurencyjnie przetwarzamy wszystkich członków (<member>),
-             zbierając ich przypisane numery.
+           * Rekurencyjnie przetwarzamy wszystkich członków (<member>), zbierając ich przypisane numery.
            * Zapisujemy rekord grupy do arkusza "servers" z details ustawionym na "group" oraz application name = "External companies".
     """
     global next_server_id, server_id_by_obj, server_details_to_id, objects_not_found
@@ -155,18 +156,21 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
     if net_obj is None:
         return None
 
+    # Pobieramy wartość z pola name
+    name_elem = net_obj.find('name')
+    obj_name = name_elem.text.strip() if name_elem is not None and name_elem.text else ""
+    # Pobieramy rozstrzygnięte dane (details)
     details_value = resolve_network_object_address(net_obj)
-    if details_value is None:
-        return None
+    # Jeśli nie uda się uzyskać details, przyjmujemy wartość z name
+    if not details_value:
+        details_value = obj_name
 
-    # Sprawdzamy, czy obiekt o tych danych już istnieje (na podstawie details)
+    # Jeśli obiekt o tych rozstrzygniętych danych już istnieje, zwracamy jego numer
     if details_value in server_details_to_id:
         return server_details_to_id[details_value]
 
     type_elem = net_obj.find('type')
     type_val = type_elem.text.strip().lower() if type_elem is not None and type_elem.text else "unknown"
-    name_elem = net_obj.find('name')
-    obj_name = name_elem.text.strip() if name_elem is not None and name_elem.text else ""
 
     if type_val == "group":
         member_ids = []
@@ -198,8 +202,10 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
         next_server_id += 1
         server_id_by_obj[obj_id] = assigned_id
 
+        # Ustalanie pól rekordu: jeśli obiekt posiada adres IP (rozstrzygnięty w details),
+        # w polu name przyjmujemy nazwę z <name> (jeśli zawiera adres IP) lub same details, a w details wpisujemy rozstrzygnięty adres.
         rec_name = obj_name if obj_name and re.search(r'\d+\.\d+\.\d+\.\d+', details_value) else details_value
-        rec_details = details_value if re.search(r'\d+\.\d+\.\d+\.\d+', details_value) else ""
+        rec_details = details_value if re.search(r'\d+\.\d+\.\d+\.\d+', details_value) else details_value
         record = {
             "id": assigned_id,
             "name": rec_name,
@@ -266,7 +272,7 @@ def get_examples_by_type(securetrack_base, username, password):
             rec = {
                 "id": "",
                 "name": obj_name if obj_name and re.search(r'\d+\.\d+\.\d+\.\d+', address) else address,
-                "details": address if re.search(r'\d+\.\d+\.\d+\.\d+', address) else "",
+                "details": address if re.search(r'\d+\.\d+\.\d+\.\d+', address) else address,
                 "comment": "",
                 "member id": "",
                 "application name": "External companies"
@@ -330,7 +336,7 @@ def main():
         print(f"Przetworzono {processed} z {total_rules} reguł")
         process_rule_networks(rule, securetrack_base, username, password, secureapp_cmdb, secureapp_nat, "src_network")
         process_rule_networks(rule, securetrack_base, username, password, secureapp_cmdb, secureapp_nat, "dst_network")
-        # Po każdej 100 regule zapisujemy aktualny stan arkusza
+        # Co 100 reguł zapisujemy aktualny stan arkusza
         if processed % 100 == 0:
             wb.save("import_applications_template_modified.xlsx")
             print(f"Zapisano dane po przetworzeniu {processed} reguł.")
