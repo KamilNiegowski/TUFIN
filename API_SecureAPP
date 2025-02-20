@@ -47,9 +47,14 @@ def resolve_network_object_address(net_obj_elem):
       - Dla typu "host" → zwraca zawartość <ip>
       - Dla typu "subnet" → zwraca "ip/prefix" (obliczany na podstawie <netmask>)
       - Dla typu "range" → zwraca "first_ip-last_ip"
-      - Dla typu "group" → (obsługiwane rekurencyjnie – tutaj nie rozwiązuje)
-      - W pozostałych przypadkach → zwraca pusty ciąg
+      - Dla typu "group" → (obsługiwane rekurencyjnie, tutaj nie rozwiązuje)
+      - W pozostałych przypadkach → zwraca wartość z <name>
     """
+    name_elem = net_obj_elem.find('name')
+    # Jeśli nazwa to "any" lub "all", zwracamy stałą wartość
+    if name_elem is not None and name_elem.text and name_elem.text.strip().lower() in ("any", "all"):
+        return "10.0.0.0/8"
+
     type_elem = net_obj_elem.find('type')
     type_val = type_elem.text.strip().lower() if type_elem is not None and type_elem.text else None
 
@@ -57,7 +62,8 @@ def resolve_network_object_address(net_obj_elem):
         ip_elem = net_obj_elem.find('ip')
         if ip_elem is not None and ip_elem.text:
             return ip_elem.text.strip()
-        return ""
+        # Jeśli nie ma IP, zwracamy nazwę
+        return name_elem.text.strip() if name_elem is not None and name_elem.text else ""
     elif type_val == "subnet":
         ip_elem = net_obj_elem.find('ip')
         netmask_elem = net_obj_elem.find('netmask')
@@ -66,7 +72,7 @@ def resolve_network_object_address(net_obj_elem):
             netmask = netmask_elem.text.strip()
             prefix = netmask_to_prefix(netmask)
             return f"{subnet_ip}/{prefix}" if prefix is not None else subnet_ip
-        return ""
+        return name_elem.text.strip() if name_elem is not None and name_elem.text else ""
     elif type_val == "range":
         first_ip_elem = net_obj_elem.find('first_ip')
         last_ip_elem = net_obj_elem.find('last_ip')
@@ -74,13 +80,13 @@ def resolve_network_object_address(net_obj_elem):
             return f"{first_ip_elem.text.strip()}-{last_ip_elem.text.strip()}"
         return ""
     else:
-        # Dla innych typów nie mamy specyficznej logiki, zwracamy pusty ciąg
-        return ""
+        # Dla nieokreślonych typów zwracamy nazwę – jeżeli jest pusta, używamy "unknown"
+        return name_elem.text.strip() if name_elem is not None and name_elem.text else "unknown"
 
 def ip_exists_in_app(address, endpoint, username, password):
     """
     Sprawdza, czy dany adres (pole details) występuje w SecureApp,
-    korzystając z endpointa: {endpoint}?ip={address} oraz autoryzacji.
+    korzystając z endpointa {endpoint}?ip={address} oraz autoryzacji.
     Jeśli serwer zwraca 404 lub wystąpią inne błędy, zwraca False.
     """
     query_url = f"{endpoint}?ip={address}"
@@ -126,12 +132,12 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
     Rekurencyjnie przetwarza obiekt sieciowy:
       - Sprawdza, czy obiekt (na podstawie pola details) już istnieje – jeśli tak, zwraca przypisany numer.
       - Dla obiektów niebędących grupą:
-            * Ustala rozstrzygnięty adres (details) oraz nazwę (name).
-            * Jeśli obiekt nie występuje w SecureApp (sprawdzane po details), dodaje rekord do arkusza "servers"
-              (application name = "External companies").
+            * Ustala rozstrzygnięty adres (details) oraz nazwę (name) na podstawie <name> i <ip>.
+            * Sprawdza, czy obiekt występuje w SecureApp (na podstawie details).
+            * Jeśli nie, dodaje rekord do arkusza "servers" (application name = "External companies").
       - Dla obiektów typu group:
             * Przetwarza rekurencyjnie wszystkich członków, zbiera ich numery.
-            * Dodaje rekord grupy do arkusza "servers" z details = "group" oraz member id łączone są średnikiem.
+            * Dodaje rekord grupy do arkusza "servers" z details = "group" oraz polem member id zawierającym listę numerów członków.
     """
     global servers_added_id, server_id_by_obj, server_details_to_id
 
@@ -166,7 +172,7 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
             "name": obj_name,
             "details": "group",
             "comment": "",
-            "member id": ";".join(member_ids),
+            "member id": ", ".join(member_ids),
             "application name": "External companies"
         }
         write_record_to_sheet(record)
@@ -183,8 +189,7 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
             "member id": "",
             "application name": "External companies"
         }
-        if ip_exists_in_app(details_value, secureapp_cmdb, username, password) or \
-           ip_exists_in_app(details_value, secureapp_nat, username, password):
+        if ip_exists_in_app(details_value, secureapp_cmdb, username, password) or ip_exists_in_app(details_value, secureapp_nat, username, password):
             return None
         else:
             write_record_to_sheet(record)
@@ -243,7 +248,7 @@ def main():
             print("Wszystkie reguły zostały przetworzone. Przechodzę do kolejnych etapów.")
             break
 
-    # Dodatkowe pełne sprawdzenie – przetwarzamy pełny zbiór obiektów, aby upewnić się, że wszystkie unikalne rekordy (po 'details') zostały dodane
+    # Dodatkowe sprawdzenie – przetwarzamy pełny zbiór obiektów, aby upewnić się, że nie ma duplikatów
     url = f"{securetrack_base}/network_objects/"
     resp = requests.get(url, auth=(username, password), verify=False)
     resp.raise_for_status()
