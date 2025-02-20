@@ -18,7 +18,7 @@ server_details_to_id = {}
 
 # Globalne zmienne dotyczące arkusza Excel
 servers_sheet = None
-current_row = 4  # Zaczynamy zapisywać od wiersza 4
+current_row = 2  # Zaczynamy zapisywać od wiersza 2
 
 def netmask_to_prefix(netmask):
     """Konwertuje maskę sieciową (np. '255.255.255.0') do notacji CIDR (np. '24')."""
@@ -232,7 +232,7 @@ def main():
     # Otwieramy plik Excel "import_applications_template.xlsx" i wybieramy arkusz "servers"
     wb = openpyxl.load_workbook("import_applications_template.xlsx")
     servers_sheet = wb["servers"]
-    current_row = 4
+    current_row = 2
 
     # Przetwarzamy reguły z API SecureTrack i zapisujemy co 100 reguł
     rules_url = f"{securetrack_base}/rules"
@@ -255,7 +255,7 @@ def main():
             print("Wszystkie reguły zostały przetworzone. Przechodzę do kolejnych etapów.")
             break
 
-    print("Wszystkie unikalne obiekty zostały wpisane do arkusza 'servers'.")
+    wb.save("import_applications_template_modified.xlsx")
     print("Zaktualizowano arkusz 'servers' w pliku import_applications_template_modified.xlsx")
 
 if __name__ == '__main__':
