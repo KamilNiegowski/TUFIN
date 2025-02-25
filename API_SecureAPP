@@ -31,13 +31,12 @@ servers_sheet = None
 services_sheet = None
 connections_sheet = None
 current_row = 2           # dla arkusza "servers"
-current_row_services = 257  # dla arkusza "services"
-current_row_connections = 2 # dla arkusza "connections" (zakładamy, że nagłówki są w wierszu 1)
+current_row_services = 257  # dla arkusza "services" – zaczynamy od wiersza 257
+current_row_connections = 2 # dla arkusza "connections" (nagłówki w wierszu 1)
 
 # ===============================
-# FUNKCJE POMOCNICZE DLA SIEC
+# FUNKCJE POMOCNICZE DLA OBIEKTÓW SIECIOWYCH (servers)
 def netmask_to_prefix(netmask):
-    """Konwertuje maskę sieciową (np. '255.255.255.0') do notacji CIDR (np. '24')."""
     parts = netmask.split('.')
     if len(parts) != 4:
         return None
@@ -46,7 +45,6 @@ def netmask_to_prefix(netmask):
     return str(prefix_length)
 
 def get_network_object_by_id(obj_id, securetrack_base, username, password):
-    """Pobiera obiekt sieciowy (element <network_object>) po jego ID."""
     url = f"{securetrack_base}/network_objects/{obj_id}"
     resp = requests.get(url, auth=(username, password), verify=False)
     resp.raise_for_status()
@@ -57,24 +55,12 @@ def get_network_object_by_id(obj_id, securetrack_base, username, password):
     return net_obj
 
 def resolve_network_object_address(net_obj_elem):
-    """
-    Rozwiązuje adres obiektu na podstawie XML.
-      - Jeśli <name> ma wartość "any" lub "all" → zwraca ("10.0.0.0/8", False)
-      - Dla typu "host" → zwraca zawartość <ip> (jeśli brak – pusty ciąg)
-      - Dla typu "subnet" → zwraca "ip/prefix" (na podstawie <netmask>; przy braku danych – pusty ciąg)
-      - Dla typu "range" → zwraca "first_ip-last_ip" (lub pusty ciąg)
-      - Jeśli wynik pozostaje pusty, sprawdzamy, czy element <class_name> ma wartość "identity_role".
-        Jeśli tak – zwracamy tę wartość oraz flagę True.
-    Zwracamy krotkę (result, from_class_name)
-    """
     obtained_from_class_name = False
     name_elem = net_obj_elem.find('name')
     if name_elem is not None and name_elem.text and name_elem.text.strip().lower() in ("any", "all"):
         return ("10.0.0.0/8", False)
-
     type_elem = net_obj_elem.find('type')
     type_val = type_elem.text.strip().lower() if type_elem is not None and type_elem.text else None
-
     result = ""
     if type_val == "host":
         ip_elem = net_obj_elem.find('ip')
@@ -93,7 +79,6 @@ def resolve_network_object_address(net_obj_elem):
         last_ip_elem = net_obj_elem.find('last_ip')
         if first_ip_elem is not None and first_ip_elem.text and last_ip_elem is not None and last_ip_elem.text:
             result = f"{first_ip_elem.text.strip()}-{last_ip_elem.text.strip()}"
-
     if result == "":
         class_name_elem = net_obj_elem.find('class_name')
         if class_name_elem is not None and class_name_elem.text and class_name_elem.text.strip().lower() == "identity_role":
@@ -102,11 +87,6 @@ def resolve_network_object_address(net_obj_elem):
     return (result, obtained_from_class_name)
 
 def ip_exists_in_app(address, endpoint, username, password):
-    """
-    Sprawdza, czy dany adres (pole details) występuje w SecureApp,
-    korzystając z endpointa: {endpoint}?ip={address} oraz autoryzacji.
-    W przypadku błędów lub statusu 404 zwraca False.
-    """
     if not address:
         return False
     query_url = f"{endpoint}?ip={address}"
@@ -131,7 +111,6 @@ def ip_exists_in_app(address, endpoint, username, password):
         return False
 
 def write_record_to_sheet(record):
-    """Zapisuje rekord do arkusza 'servers'."""
     global current_row, servers_sheet, servers_added_id
     record["id"] = servers_added_id
     row_data = [
@@ -150,7 +129,6 @@ def write_record_to_sheet(record):
 # ===============================
 # FUNKCJE DLA USŁUG (services)
 def get_service_by_id(service_id, securetrack_base, username, password):
-    """Pobiera obiekt usługi (element <service>) po jego ID."""
     url = f"{securetrack_base}/services/{service_id}"
     resp = requests.get(url, auth=(username, password), verify=False)
     resp.raise_for_status()
@@ -161,20 +139,12 @@ def get_service_by_id(service_id, securetrack_base, username, password):
     return service_elem
 
 def resolve_service_details(service_elem):
-    """
-    Rozwiązuje szczegóły usługi.
-      - Dla typów "udp_service" lub "tcp_service" – pobiera wartości z tagów <min> i <max>
-        i tworzy zapis np. "udp:53" lub "tcp:8001-9001".
-      - Dla typu "group" zwraca ("group", nazwa, typ).
-    Zwracamy krotkę (details, service_name, service_type).
-    """
     type_elem = service_elem.find('type')
     if type_elem is None or not type_elem.text:
         return ("", "unknown", None)
     service_type = type_elem.text.strip().lower()
     name_elem = service_elem.find('name')
     service_name = name_elem.text.strip() if name_elem is not None and name_elem.text else "unknown"
-
     if service_type in ("udp_service", "tcp_service"):
         protocol = "udp" if service_type == "udp_service" else "tcp"
         min_elem = service_elem.find('min')
@@ -195,7 +165,6 @@ def resolve_service_details(service_elem):
         return ("", service_name, service_type)
 
 def write_service_record(record):
-    """Zapisuje rekord do arkusza 'services'."""
     global current_row_services, services_sheet, services_added_id
     record["id"] = services_added_id
     row_data = [
@@ -210,20 +179,8 @@ def write_service_record(record):
     current_row_services += 1
     services_added_id += 1
 
-# ===============================
-# Funkcja pomocnicza do wyszukiwania duplikatów w arkuszach "servers" i "services"
-def find_duplicate_in_sheets(unique_key):
-    """
-    Przeszukuje arkusze 'servers' (od wiersza 2) oraz 'services' (od wiersza 257)
-    – sprawdzając kolumny name (2) i details (3). Jeśli znajdzie dopasowanie, zwraca ID (kolumna 1).
-    """
-    # Sprawdź w arkuszu 'servers'
-    for row in servers_sheet.iter_rows(min_row=2, values_only=True):
-        if row[1] and row[1].strip().lower() == unique_key.strip().lower():
-            return row[0]
-        if row[2] and row[2].strip().lower() == unique_key.strip().lower():
-            return row[0]
-    # Sprawdź w arkuszu 'services' (od wiersza 257)
+def find_duplicate_in_services_sheet(unique_key):
+    # Przeszukujemy tylko arkusz "services" (od wiersza 257)
     for row in services_sheet.iter_rows(min_row=257, values_only=True):
         if row[1] and row[1].strip().lower() == unique_key.strip().lower():
             return row[0]
@@ -232,23 +189,14 @@ def find_duplicate_in_sheets(unique_key):
     return None
 
 def process_service(service_id, securetrack_base, username, password):
-    """
-    Przetwarza obiekt usługi.
-      - Jeśli usługa już istnieje (sprawdzana unikatowością – zarówno po details, jak i name), zwraca istniejące ID.
-      - Dla usług typu udp_service/tcp_service tworzy format details na podstawie portów.
-      - Dla grup rekurencyjnie przetwarza członków.
-    """
     global services_added_id, service_id_by_obj, service_details_to_id
-
     service_elem = get_service_by_id(service_id, securetrack_base, username, password)
     if service_elem is None:
         return None
-
     details_value, service_name, service_type = resolve_service_details(service_elem)
-
     if service_type == "group":
         unique_key = service_name  # dla grup używamy nazwy
-        dup_id = find_duplicate_in_sheets(unique_key)
+        dup_id = find_duplicate_in_services_sheet(unique_key)
         if dup_id is not None:
             service_details_to_id[unique_key] = dup_id
             return dup_id
@@ -273,7 +221,7 @@ def process_service(service_id, securetrack_base, username, password):
         return record["id"]
     else:
         unique_key = service_name if details_value == "" else details_value
-        dup_id = find_duplicate_in_sheets(unique_key)
+        dup_id = find_duplicate_in_services_sheet(unique_key)
         if dup_id is not None:
             service_details_to_id[unique_key] = dup_id
             return dup_id
@@ -289,11 +237,13 @@ def process_service(service_id, securetrack_base, username, password):
         return record["id"]
 
 # ===============================
-# Modyfikacja funkcji dla sieci – zwracają teraz ID przypisane do obiektu (lub łączony ciąg, jeśli jest ich więcej)
+# FUNKCJE DLA OBIEKTÓW SIECIOWYCH W REGUŁACH
 def process_rule_networks(rule_elem, securetrack_base, username, password, secureapp_cmdb, secureapp_nat, field):
     """
     Przetwarza wszystkie obiekty z danego pola reguły (np. "src_network" lub "dst_network")
     i zwraca ciąg ID oddzielonych średnikiem.
+    Jeśli process_object() nie zwróci ID, podejmujemy próbę pobrania klucza (unique_key)
+    i wyszukiwania go w słownikach secureapp_cmdb lub secureapp_nat lub lokalnym słowniku.
     """
     ids = []
     for net_elem in rule_elem.findall(field):
@@ -301,14 +251,27 @@ def process_rule_networks(rule_elem, securetrack_base, username, password, secur
         if id_elem is not None and id_elem.text:
             obj_id = id_elem.text.strip()
             res = process_object(obj_id, securetrack_base, username, password, secureapp_cmdb, secureapp_nat)
+            if res is None:
+                net_obj = get_network_object_by_id(obj_id, securetrack_base, username, password)
+                details_value, from_class_name = resolve_network_object_address(net_obj)
+                if details_value == "" or from_class_name:
+                    unique_key = net_obj.find('name').text.strip() if net_obj.find('name') is not None else ""
+                else:
+                    unique_key = details_value
+                if unique_key in secureapp_cmdb:
+                    res = secureapp_cmdb[unique_key]
+                elif unique_key in secureapp_nat:
+                    res = secureapp_nat[unique_key]
+                elif unique_key in server_details_to_id:
+                    res = server_details_to_id[unique_key]
             if res is not None:
                 ids.append(str(res))
     return ";".join(ids)
 
 def process_rule_services(rule_elem, securetrack_base, username, password):
     """
-    Przetwarza obiekty usługi z pola <dst_service> w regule.
-    Zwraca ciąg ID (z arkusza services) oddzielonych średnikiem.
+    Przetwarza obiekty usługi z pola <dst_service> w regule
+    i zwraca ciąg ID (z arkusza services) oddzielonych średnikiem.
     """
     service_ids = []
     dst_service_elem = rule_elem.find('dst_service')
@@ -322,33 +285,22 @@ def process_rule_services(rule_elem, securetrack_base, username, password):
     return ";".join(service_ids)
 
 # ===============================
-# Funkcje dla obiektów sieciowych (servers)
+# FUNKCJE DLA OBIEKTÓW SIECIOWYCH (servers) W REGUŁACH
 def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb, secureapp_nat):
-    """
-    Rekurencyjnie przetwarza obiekt sieciowy.
-      - Jeśli obiekt już istnieje (unikatowość sprawdzana jest po details, a gdy brak – po name), zwraca istniejące ID.
-      - Dla grup rekurencyjnie przetwarza członków.
-    """
     global servers_added_id, server_id_by_obj, server_details_to_id
-
     net_obj = get_network_object_by_id(obj_id, securetrack_base, username, password)
     if net_obj is None:
         return None
-
     details_value, from_class_name = resolve_network_object_address(net_obj)
     if details_value is None:
         details_value = ""
-
     type_elem = net_obj.find('type')
     type_val = type_elem.text.strip().lower() if type_elem is not None and type_elem.text else "unknown"
     name_elem = net_obj.find('name')
     obj_name = name_elem.text.strip() if name_elem is not None and name_elem.text else "unknown"
-
     unique_key = obj_name if details_value == "" or from_class_name or type_val == "group" else details_value
-
     if unique_key in server_details_to_id:
         return server_details_to_id[unique_key]
-
     if type_val == "group":
         member_ids = []
         for member in net_obj.findall('member'):
@@ -379,7 +331,12 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
             "member id": "",
             "application name": "External companies"
         }
-        if details_value and (ip_exists_in_app(details_value, secureapp_cmdb, username, password) or ip_exists_in_app(details_value, secureapp_nat, username, password)):
+        if details_value and (ip_exists_in_app(details_value, secureapp_cmdb, username, password) or
+                              ip_exists_in_app(details_value, secureapp_nat, username, password)):
+            if details_value in secureapp_cmdb:
+                return secureapp_cmdb[details_value]
+            if details_value in secureapp_nat:
+                return secureapp_nat[details_value]
             return None
         else:
             write_record_to_sheet(record)
@@ -390,7 +347,6 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
 # ===============================
 # FUNKCJE DLA POŁĄCZEŃ (connections)
 def write_connection_record(record):
-    """Zapisuje rekord do arkusza 'connections'."""
     global current_row_connections, connections_sheet, connections_id_counter
     row_data = [
         record.get("id"),
@@ -407,15 +363,6 @@ def write_connection_record(record):
     connections_id_counter += 1
 
 def process_connection(rule_elem, securetrack_base, username, password, secureapp_cmdb, secureapp_nat):
-    """
-    Tworzy rekord połączenia na podstawie reguły.
-      - W kolumnie name zapisuje zawartość elementu <name> z reguły (jeśli istnieje).
-      - W application name zapisuje wartość <uid> z reguły.
-      - W sourceIDs – zbiór ID (z arkusza servers) dla elementów <src_network>.
-      - W destination IDs – analogicznie dla <dst_network>.
-      - W service IDs – zbiór ID (z arkusza services) dla usług (<dst_service>).
-      Jeśli jest kilka, ID oddzielone są średnikiem.
-    """
     global connections_id_counter
     name_elem = rule_elem.find('name')
     conn_name = name_elem.text.strip() if name_elem is not None and name_elem.text else ""
@@ -436,7 +383,7 @@ def process_connection(rule_elem, securetrack_base, username, password, secureap
     write_connection_record(record)
 
 # ===============================
-# Funkcja główna
+# FUNKCJA GŁÓWNA
 def main():
     global servers_sheet, services_sheet, connections_sheet
     global current_row, current_row_services, current_row_connections
@@ -469,12 +416,9 @@ def main():
     for rule in rules_root.findall('rule'):
         processed += 1
         print(f"Przetworzono {processed} z {total_rules} reguł")
-        # Przetwarzanie sieci w regule
         process_rule_networks(rule, securetrack_base, username, password, secureapp_cmdb, secureapp_nat, "src_network")
         process_rule_networks(rule, securetrack_base, username, password, secureapp_cmdb, secureapp_nat, "dst_network")
-        # Przetwarzanie usług w regule
         process_rule_services(rule, securetrack_base, username, password)
-        # Tworzenie rekordu połączenia
         process_connection(rule, securetrack_base, username, password, secureapp_cmdb, secureapp_nat)
         if processed % 100 == 0:
             wb.save("import_applications_template_modified.xlsx")
