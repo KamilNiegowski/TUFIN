@@ -40,17 +40,16 @@ def normalize_key(key):
 
 # ===============================
 # POMOCNICZA FUNKCJA DO SPRAWDZANIA ZEWNĘTRZNYCH ŹRÓDEŁ (XML)
+# Zakładamy, że odpowiedź API ma strukturę:
+# <network_objects>
+#   <network_object>
+#       <id>126487</id>
+#       <ip>10.99.31.157</ip>
+#       ...
+#   </network_object>
+#   ...
+# </network_objects>
 def get_external_id_from_xml(key_norm, external_xml):
-    # Zakładamy, że external_xml ma strukturę:
-    # <network_objects>
-    #   <network_object>
-    #       <id>...</id>
-    #       <ip>...</ip>
-    #       ...
-    #   </network_object>
-    #   ...
-    # </network_objects>
-    # Jeśli external_xml nie ma tagu network_objects, przyjmujemy go bezpośrednio.
     network_objs = external_xml.find("network_objects")
     if network_objs is None:
         network_objs = external_xml
@@ -130,7 +129,7 @@ def write_record_to_sheet(record):
     current_row += 1
     servers_added_id += 1
 
-# Funkcja zapisu rekordu z zewnętrznego źródła – używamy ID zewnętrznego i wpisujemy źródło w "application name"
+# Funkcja do zapisu rekordu z zewnętrznego źródła – używamy ID zewnętrznego i wpisujemy źródło
 def write_external_record_to_sheet(record, ext_id, ext_source):
     global current_row, servers_sheet
     record["id"] = ext_id
@@ -148,7 +147,7 @@ def write_external_record_to_sheet(record, ext_id, ext_source):
     current_row += 1
 
 # ===============================
-# FUNKCJE DLA USŁUG (services) – działają analogicznie
+# FUNKCJE DLA USŁUG (services) – działają analogicznie (pomijamy modyfikację external, bo założenie dotyczy głównie adresów IP)
 def get_service_by_id(service_id, securetrack_base, username, password):
     url = f"{securetrack_base}/services/{service_id}"
     resp = requests.get(url, auth=(username, password), verify=False)
@@ -283,7 +282,7 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
     if norm_key in server_details_to_id:
         return server_details_to_id[norm_key]
 
-    # Sprawdzamy w zewnętrznych słownikach secureapp (XML)
+    # Sprawdzamy w zewnętrznych źródłach (XML)
     if norm_key:
         ext_id = get_external_id_from_xml(norm_key, secureapp_cmdb)
         if ext_id is not None:
@@ -386,7 +385,7 @@ def process_connection(rule_elem, securetrack_base, username, password, secureap
     write_connection_record(record)
 
 # ===============================
-# FUNKCJE DLA OBIEKTÓW SIECIOWYCH W REGUŁACH – iterujemy przez WSZYSTKIE elementy <id> w danym polu
+# FUNKCJE DLA OBIEKTÓW SIECIOWYCH W REGUŁACH – iterujemy przez wszystkie elementy <id> w danym polu
 def process_rule_networks(rule_elem, securetrack_base, username, password, secureapp_cmdb, secureapp_nat, field):
     ids = []
     for net_elem in rule_elem.findall(field):
@@ -436,7 +435,7 @@ def main():
     securetrack_base = tufin_config['securetrack_test_s2-d-sv-prod-sms']
     username = tufin_config['username']
     password = tufin_config['password']
-    # W tym przykładzie secureapp_cmdb oraz secureapp_nat są plikami XML; należy je sparsować:
+    # Zakładamy, że zapytania API zwracają XML – parsujemy je tutaj
     secureapp_cmdb_xml = ET.parse(tufin_config['secureapp_CMDB']).getroot()
     secureapp_nat_xml = ET.parse(tufin_config['secureapp_NAT']).getroot()
 
