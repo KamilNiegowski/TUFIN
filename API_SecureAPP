@@ -390,6 +390,7 @@ def main():
     tufin_config = config['tufin']
     securetrack_base = tufin_config['securetrack_test_s2-d-sv-prod-sms']
     username = tufin_config['username']
+
     password = tufin_config['password']
     secureapp_cmdb = tufin_config['secureapp_CMDB']
     secureapp_nat = tufin_config['secureapp_NAT']
