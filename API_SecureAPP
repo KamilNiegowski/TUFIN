@@ -49,6 +49,36 @@ def get_external_id(key_norm, external_dict):
     return None
 
 # ===============================
+# Nowa funkcja do przetwarzania zewnętrznych obiektów z secureapp_cmdb i secureapp_nat
+def process_external_servers(secureapp_cmdb, secureapp_nat):
+    global servers_sheet, current_row, server_details_to_id
+    # Przetwarzanie obiektów z secureapp_cmdb
+    for key, ext_id in secureapp_cmdb.items():
+        record = {
+            "name": key,
+            "details": "",
+            "comment": "",
+            "member id": "",
+            "application name": "secureapp_cmdb"
+        }
+        write_external_record_to_sheet(record, ext_id, "secureapp_cmdb")
+        norm_key = normalize_key(key)
+        server_details_to_id[norm_key] = ext_id
+
+    # Przetwarzanie obiektów z secureapp_nat
+    for key, ext_id in secureapp_nat.items():
+        record = {
+            "name": key,
+            "details": "",
+            "comment": "",
+            "member id": "",
+            "application name": "secureapp_nat"
+        }
+        write_external_record_to_sheet(record, ext_id, "secureapp_nat")
+        norm_key = normalize_key(key)
+        server_details_to_id[norm_key] = ext_id
+
+# ===============================
 # FUNKCJE POMOCNICZE DLA OBIEKTÓW SIECIOWYCH (servers)
 def netmask_to_prefix(netmask):
     parts = netmask.split('.')
@@ -204,7 +234,7 @@ def process_service(service_id, securetrack_base, username, password):
     dup_by_name = find_duplicate_in_services_sheet(service_name)
     dup_by_details = None
     if details_value.strip():
-        dup_by_details = find_duplicate_in_services_sheet(details_value)
+        dup_by_details = find_duplicateIn_services_sheet(details_value)
     if dup_by_name is not None:
         return dup_by_name
     if dup_by_details is not None:
@@ -435,6 +465,9 @@ def main():
     current_row = 2
     current_row_services = 257
     current_row_connections = 2
+
+    # Dodanie obiektów z secureapp_cmdb i secureapp_nat do arkusza servers na początku
+    process_external_servers(secureapp_cmdb, secureapp_nat)
 
     rules_url = f"{securetrack_base}/rules"
     rules_resp = requests.get(rules_url, auth=(username, password), verify=False)
