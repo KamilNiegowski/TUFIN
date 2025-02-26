@@ -86,25 +86,6 @@ def resolve_network_object_address(net_obj_elem):
             obtained_from_class_name = True
     return (result, obtained_from_class_name)
 
-def ip_exists_in_app(address, endpoint, username, password):
-    # Funkcja pomocnicza – może być używana przy debugowaniu, jednak w głównej logice
-    # teraz nie jest wykorzystywana do wyszukiwania w secureapp słownikach.
-    if not address:
-        return False
-    query_url = f"{endpoint}?ip={address}"
-    try:
-        resp = requests.get(query_url, auth=(username, password), verify=False)
-        if resp.status_code == 404:
-            return False
-        resp.raise_for_status()
-        xml_root = ET.fromstring(resp.content)
-        for ip_elem in xml_root.findall('.//ip'):
-            if ip_elem.text and ip_elem.text.strip() == address:
-                return True
-        return False
-    except Exception as e:
-        return False
-
 def write_record_to_sheet(record):
     global current_row, servers_sheet, servers_added_id
     record["id"] = servers_added_id
@@ -247,7 +228,7 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
     unique_key = obj_name if details_value == "" or from_class_name or type_val == "group" else details_value
     if unique_key in server_details_to_id:
         return server_details_to_id[unique_key]
-    # Jeśli obiekt nie został dodany lokalnie, sprawdzamy bezpośrednio w słownikach secureapp
+    # Jeśli obiekt (adres) jest już znany w secureapp – zwracamy ID z odpowiedniego słownika i nie dodajemy do arkusza
     if details_value:
         if details_value in secureapp_cmdb:
             return secureapp_cmdb[details_value]
@@ -283,7 +264,7 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
             "member id": "",
             "application name": "External companies"
         }
-        # Jeśli adres występuje w secureapp – zwracamy ID z tych słowników
+        # Jeśli adres występuje w secureapp – zwracamy ID z tych słowników (bez dodawania do arkusza)
         if details_value:
             if details_value in secureapp_cmdb:
                 return secureapp_cmdb[details_value]
