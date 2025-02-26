@@ -53,18 +53,20 @@ def get_external_id(key_norm, external_dict):
 def process_external_servers(secureapp_cmdb_url, secureapp_nat_url, username, password):
     global servers_sheet, current_row, server_details_to_id
 
-    # Pomocnicza funkcja do przetwarzania pojedynczego źródła
     def process_source(url, app_source):
+        count = 0
         resp = requests.get(url, auth=(username, password), verify=False)
         resp.raise_for_status()
         root = ET.fromstring(resp.content)
-        # Jeśli tag główny nie jest "network_objects", spróbuj znaleźć element o tej nazwie
+        # Jeśli główny tag nie jest "network_objects", spróbuj go wyszukać
         if root.tag.lower() != "network_objects":
             network_objects = root.find("network_objects")
         else:
             network_objects = root
+        objects = []
         if network_objects is not None:
-            for net_obj in network_objects.findall("network_object"):
+            objects = network_objects.findall("network_object")
+            for net_obj in objects:
                 ext_id = net_obj.findtext("id", default="").strip()
                 key = net_obj.findtext("name", default="").strip()
                 ip = net_obj.findtext("ip", default="").strip()  # wykorzystujemy IP jako szczegóły
@@ -79,11 +81,14 @@ def process_external_servers(secureapp_cmdb_url, secureapp_nat_url, username, pa
                 write_external_record_to_sheet(record, ext_id, app_source)
                 norm_key = normalize_key(key)
                 server_details_to_id[norm_key] = ext_id
+                count += 1
+        return count, len(objects)
 
-    # Najpierw przetwarzamy secureapp_cmdb
-    process_source(secureapp_cmdb_url, "secureapp_cmdb")
-    # Następnie secureapp_nat
-    process_source(secureapp_nat_url, "secureapp_nat")
+    cmdb_count, cmdb_total = process_source(secureapp_cmdb_url, "secureapp_cmdb")
+    nat_count, nat_total = process_source(secureapp_nat_url, "secureapp_nat")
+
+    print(f"Pobrano {cmdb_count} obiektów z secureapp_cmdb (dostępnych: {cmdb_total})")
+    print(f"Pobrano {nat_count} obiektów z secureapp_nat (dostępnych: {nat_total})")
 
 # ===============================
 # FUNKCJE POMOCNICZE DLA OBIEKTÓW SIECIOWYCH (servers)
@@ -153,7 +158,6 @@ def write_record_to_sheet(record):
     current_row += 1
     servers_added_id += 1
 
-# Funkcja do zapisu rekordu, gdy obiekt pochodzi z zewnętrznego API
 def write_external_record_to_sheet(record, ext_id, ext_source):
     global current_row, servers_sheet
     record["id"] = ext_id
@@ -299,7 +303,6 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb_
     if norm_key in server_details_to_id:
         return server_details_to_id[norm_key]
 
-    # Jeśli nie znaleźliśmy, sprawdzamy jeszcze raz – dane z API powinny być już zapisane
     found = server_details_to_id.get(norm_key)
     if found is not None:
         return found
@@ -430,10 +433,10 @@ def main():
     current_row_services = 257
     current_row_connections = 2
 
-    # Najpierw pobieramy obiekty z API secureapp_cmdb oraz secureapp_nat
+    # Pobieramy obiekty z API secureapp_cmdb oraz secureapp_nat i wyświetlamy liczbę pobranych obiektów
     process_external_servers(secureapp_cmdb_url, secureapp_nat_url, username, password)
 
-    # Następnie przetwarzamy reguły
+    # Przetwarzanie reguł
     rules_url = f"{securetrack_base}/rules"
     rules_resp = requests.get(rules_url, auth=(username, password), verify=False)
     rules_resp.raise_for_status()
