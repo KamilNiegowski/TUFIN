@@ -30,8 +30,8 @@ servers_sheet = None
 services_sheet = None
 connections_sheet = None
 external_dict_sheet = None
-current_row = 2            # Arkusz "servers" – wiersze od 2
-current_row_services = 257 # Arkusz "services" – nowe rekordy od 257
+current_row = 2            # Arkusz "servers" – wiersze zaczynają się od 2
+current_row_services = 257 # Arkusz "services" – nowe rekordy dodajemy od wiersza 257
 current_row_connections = 2# Arkusz "connections" – nagłówki w wierszu 1
 current_row_ext = 2        # Arkusz "external dictionary" – wiersze od 2
 
@@ -47,6 +47,19 @@ def normalize_key(key):
 # FUNKCJA BUDUJĄCA GLOBALNY external_dict
 def build_external_dict(secureapp_cmdb, secureapp_nat):
     ext = {}
+    # Jeśli secureapp_cmdb nie jest dict, spróbuj załadować jako JSON
+    if not isinstance(secureapp_cmdb, dict):
+        try:
+            secureapp_cmdb = json.loads(secureapp_cmdb)
+        except Exception as e:
+            print(f"[ERROR] secureapp_CMDB nie jest słownikiem: {e}")
+            secureapp_cmdb = {}
+    if not isinstance(secureapp_nat, dict):
+        try:
+            secureapp_nat = json.loads(secureapp_nat)
+        except Exception as e:
+            print(f"[ERROR] secureapp_NAT nie jest słownikiem: {e}")
+            secureapp_nat = {}
     if isinstance(secureapp_cmdb, dict):
         for k, v in secureapp_cmdb.items():
             norm = normalize_key(k)
@@ -76,6 +89,7 @@ def write_external_dict_sheet(ext_dict, wb):
         sheet.cell(row=current_row_ext, column=3, value=details)
         sheet.cell(row=current_row_ext, column=4, value=source)
         current_row_ext += 1
+    print(f"[DEBUG] External dictionary zapisany z {len(ext_dict)} wpisami.")
 
 # ===============================
 # POMOCNICZA FUNKCJA DO SPRAWDZANIA ZEWNĘTRZNYCH SŁOWNIKÓW – z external_dict
@@ -172,7 +186,7 @@ def write_external_record_to_sheet(record, ext_id, ext_source):
     current_row += 1
 
 # ===============================
-# FUNKCJE DLA USŁUG (services)
+# FUNKCJE DLA USŁUG (services) – bez zmian
 def get_service_by_id(service_id, securetrack_base, username, password):
     url = f"{securetrack_base}/services/{service_id}"
     resp = requests.get(url, auth=(username, password), verify=False)
@@ -308,11 +322,10 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
         return server_details_to_id[norm_key]
 
     # Sprawdzamy w globalnym external dictionary
-    ext_id = get_external_from_dict(norm_key)
-    if ext_id is not None:
-        # Znaleziono obiekt w external_dict – zapisujemy rekord z informacją o źródle
+    ext_val = get_external_from_dict(norm_key)
+    if ext_val is not None:
         source = ext_dict[norm_key][3]
-        print(f"[INFO] External server found for key '{norm_key}' in {source}: {ext_id}")
+        print(f"[INFO] External server found for key '{norm_key}' in {source}: {ext_val}")
         record = {
             "name": obj_name,
             "details": details_value,
@@ -320,9 +333,9 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
             "member id": "",
             "application name": source
         }
-        write_external_record_to_sheet(record, ext_id, source)
-        server_details_to_id[norm_key] = ext_id
-        return ext_id
+        write_external_record_to_sheet(record, ext_val, source)
+        server_details_to_id[norm_key] = ext_val
+        return ext_val
 
     if type_val == "group":
         member_ids = []
@@ -450,6 +463,20 @@ def main():
     password = tufin_config['password']
     secureapp_cmdb = tufin_config['secureapp_CMDB']
     secureapp_nat = tufin_config['secureapp_NAT']
+
+    # Jeśli secureapp_cmdb/secureapp_nat nie są dict, spróbujmy je rozpakować
+    if not isinstance(secureapp_cmdb, dict):
+        try:
+            secureapp_cmdb = json.loads(secureapp_cmdb)
+        except Exception as e:
+            print(f"[ERROR] secureapp_CMDB: {e}")
+            secureapp_cmdb = {}
+    if not isinstance(secureapp_nat, dict):
+        try:
+            secureapp_nat = json.loads(secureapp_nat)
+        except Exception as e:
+            print(f"[ERROR] secureapp_NAT: {e}")
+            secureapp_nat = {}
 
     # Budujemy globalny external dictionary
     ext_dict = build_external_dict(secureapp_cmdb, secureapp_nat)
