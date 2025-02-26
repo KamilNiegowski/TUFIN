@@ -1,87 +1,132 @@
 import json
 import requests
 import xml.etree.ElementTree as ET
-import openpyxl
 import urllib3
+import openpyxl
 
 # Wyłączenie ostrzeżeń o SSL
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-# === Pobieranie konfiguracji ===
+# ====================================================
+# FUNKCJE POBIERANIA I PRZETWARZANIA OBIEKTÓW Z API
+# ====================================================
+
+def fetch_network_objects(api_url, username, password):
+    """
+    Pobiera dane z danego API i zwraca korzeń drzewa XML.
+    """
+    response = requests.get(api_url, auth=(username, password), verify=False)
+    if response.status_code != 200:
+        print(f"[ERROR] Błąd pobierania danych z {api_url}: {response.status_code}")
+        return None
+    return ET.fromstring(response.content)
+
+def parse_network_objects(xml_root, source):
+    """
+    Przetwarza XML i tworzy słownik, gdzie kluczem jest adres IP,
+    a wartością słownik z informacjami:
+      - id: identyfikator obiektu,
+      - name: nazwa obiektu,
+      - details: szczegóły obiektu,
+      - source: źródło (np. 'CMDB' lub 'NAT').
+    """
+    objects = {}
+    if xml_root is not None:
+        for obj in xml_root.findall(".//network_object"):
+            ip = obj.find("ip").text.strip() if obj.find("ip") is not None else None
+            if not ip:
+                continue
+            obj_id = obj.find("id").text.strip() if obj.find("id") is not None else None
+            name = obj.find("name").text.strip() if obj.find("name") is not None else ""
+            details = obj.find("details").text.strip() if obj.find("details") is not None else ""
+            objects[ip] = {"id": obj_id, "name": name, "details": details, "source": source}
+    return objects
+
+# ====================================================
+# WCZYTYWANIE KONFIGURACJI I POBIERANIE OBIEKTÓW
+# ====================================================
+
 with open('config.json', 'r') as f:
     config = json.load(f)
 
 tufin_config = config['tufin']
-securetrack_base = tufin_config['securetrack_test_s2-d-sv-prod-sms']
 username = tufin_config['username']
 password = tufin_config['password']
 secureapp_cmdb_url = tufin_config['secureapp_CMDB']
 secureapp_nat_url = tufin_config['secureapp_NAT']
 
-# === Pobieranie danych z SecureApp CMDB i NAT ===
-def fetch_network_objects(api_url):
-    response = requests.get(api_url, auth=(username, password), verify=False)
-    response.raise_for_status()
-    return ET.fromstring(response.content)
+# Pobranie XML z obu źródeł
+cmdb_xml = fetch_network_objects(secureapp_cmdb_url, username, password)
+nat_xml = fetch_network_objects(secureapp_nat_url, username, password)
 
-def parse_network_objects(xml_root):
-    ext_dict = {}
-    for obj in xml_root.findall(".//network_object"):
-        obj_id = obj.find("id").text.strip()
-        obj_ip = obj.find("ip").text.strip() if obj.find("ip") is not None else None
-        obj_name = obj.find("name").text.strip() if obj.find("name") is not None else obj_id
+# Przetworzenie obiektów z przypisaniem źródła
+cmdb_objects = parse_network_objects(cmdb_xml, "CMDB")
+nat_objects = parse_network_objects(nat_xml, "NAT")
 
-        if obj_ip:
-            ext_dict[obj_ip] = obj_id
-    return ext_dict
+# Łączymy obiekty – priorytet nadajemy obiektom z CMDB.
+# Jeżeli dany IP nie występuje w CMDB, dodajemy obiekt z NAT.
+combined_objects = cmdb_objects.copy()
+for ip, data in nat_objects.items():
+    if ip not in combined_objects:
+        combined_objects[ip] = data
 
-# Pobranie i przetworzenie danych z SecureApp CMDB i NAT
-cmdb_xml = fetch_network_objects(secureapp_cmdb_url)
-nat_xml = fetch_network_objects(secureapp_nat_url)
+# ====================================================
+# PRZYGOTOWANIE PLIKU EXCEL
+# ====================================================
 
-external_dict = parse_network_objects(cmdb_xml)
-external_dict.update(parse_network_objects(nat_xml))
-
-# === Wczytanie pliku Excel ===
 wb = openpyxl.load_workbook("import_applications_template_modified.xlsx")
 
-# Tworzenie/odświeżenie arkusza external_dict
-if "external_dict" in wb.sheetnames:
-    del wb["external_dict"]
-ws_ext = wb.create_sheet("external_dict")
-ws_ext.append(["IP", "ID"])
-for ip, eid in external_dict.items():
-    ws_ext.append([ip, eid])
+# Odświeżenie arkusza "external dictionary"
+if "external dictionary" in wb.sheetnames:
+    del wb["external dictionary"]
+ws_ext = wb.create_sheet("external dictionary")
+ws_ext.append(["IP", "ID", "Name", "Details", "Source"])
+for ip, data in combined_objects.items():
+    ws_ext.append([ip, data['id'], data['name'], data['details'], data['source']])
 
-# === Przygotowanie arkuszy ===
+# Pobranie arkuszy Rules, servers i connections
 ws_rules = wb["Rules"]
 ws_servers = wb["servers"] if "servers" in wb.sheetnames else wb.create_sheet("servers")
 ws_connections = wb["connections"] if "connections" in wb.sheetnames else wb.create_sheet("connections")
 
-# Nagłówki arkusza connections, jeśli brak
+# Dodanie nagłówków do arkusza connections, jeśli nie ma
 if ws_connections.max_row == 1:
     ws_connections.append(["ID", "Name", "Comment", "Application name", "sourceIDs", "service IDs", "destination IDs"])
 
-# Pobranie nagłówków arkusza Rules
-header = [str(cell).strip().lower() if cell else "" for cell in next(ws_rules.iter_rows(min_row=1, max_row=1, values_only=True))]
+# ====================================================
+# PRZETWARZANIE REGUŁ
+# ====================================================
+
+# Pobranie nagłówków arkusza Rules – zakładamy, że nagłówki to: source, destination, uid, service
+header_row = next(ws_rules.iter_rows(min_row=1, max_row=1, values_only=True))
+header = [str(cell).strip().lower() if cell else "" for cell in header_row]
 src_col_index = header.index("source")
 dest_col_index = header.index("destination")
 uid_col_index = header.index("uid")
 service_col_index = header.index("service")
 
-# Zbieranie istniejących serwerów
-local_entries = {row[2].strip(): row[0].strip() for row in ws_servers.iter_rows(min_row=2, values_only=True) if row[2]}
+# Zbieramy istniejące serwery z arkusza servers.
+# Zakładamy, że kolumna A zawiera ID, a kolumna C IP
+local_entries = {}
+for row in ws_servers.iter_rows(min_row=2, values_only=True):
+    if row[2]:
+        local_entries[str(row[2]).strip()] = str(row[0]).strip()
 
-# Generowanie nowych ID lokalnych
-used_ids = set(local_entries.values()) | set(external_dict.values())
+# Zbiór użytych ID – pobieramy ID zarówno z lokalnych wpisów, jak i z obiektów pobranych z API.
+used_ids = set(local_entries.values())
+for data in combined_objects.values():
+    if data['id']:
+        used_ids.add(data['id'])
+
 def generate_local_id():
+    """Generuje nowe lokalne ID, które nie występuje w użytych."""
     num = 1
     while str(num) in used_ids:
         num += 1
     used_ids.add(str(num))
     return str(num)
 
-# === Przetwarzanie pierwszych 10 reguł ===
+# Przetwarzamy pierwsze 10 reguł
 rule_count = 0
 for row in ws_rules.iter_rows(min_row=2, values_only=True):
     if rule_count >= 10:
@@ -89,32 +134,33 @@ for row in ws_rules.iter_rows(min_row=2, values_only=True):
     if not row:
         continue
 
-    # Pobranie pól z reguły
+    # Pobieramy dane reguły
     src_ips = str(row[src_col_index]).split("|")
     dest_ips = str(row[dest_col_index]).split("|")
     uid = str(row[uid_col_index]).strip()
     services = str(row[service_col_index]).split("|")
 
-    # Pobranie ID dla source
+    # Przetwarzamy źródłowe IP
     src_ids = []
     for src_ip in src_ips:
         src_ip = src_ip.strip()
-        if src_ip in external_dict:
-            src_ids.append(external_dict[src_ip])
+        if src_ip in combined_objects:
+            src_ids.append(combined_objects[src_ip]['id'])
         elif src_ip in local_entries:
             src_ids.append(local_entries[src_ip])
         else:
             new_id = generate_local_id()
+            # Dodajemy nowy wpis do arkusza servers: [ID, Name, IP]
             ws_servers.append([new_id, src_ip, src_ip])
             local_entries[src_ip] = new_id
             src_ids.append(new_id)
 
-    # Pobranie ID dla destination
+    # Przetwarzamy docelowe IP
     dest_ids = []
     for dest_ip in dest_ips:
         dest_ip = dest_ip.strip()
-        if dest_ip in external_dict:
-            dest_ids.append(external_dict[dest_ip])
+        if dest_ip in combined_objects:
+            dest_ids.append(combined_objects[dest_ip]['id'])
         elif dest_ip in local_entries:
             dest_ids.append(local_entries[dest_ip])
         else:
@@ -123,28 +169,32 @@ for row in ws_rules.iter_rows(min_row=2, values_only=True):
             local_entries[dest_ip] = new_id
             dest_ids.append(new_id)
 
-    # Pobranie ID dla usług
+    # Przetwarzamy usługi – zakładamy, że jeśli usługa występuje w local_entries, to używamy jej ID,
+    # w przeciwnym razie traktujemy nazwę usługi jako jej identyfikator.
     service_ids = []
     for service in services:
         service = service.strip()
         if service in local_entries:
             service_ids.append(local_entries[service])
         else:
-            service_ids.append(service)  # Zakładamy, że ID usługi to nazwa usługi
+            service_ids.append(service)
 
-    # Tworzenie wpisu w connections
+    # Tworzymy wpis w arkuszu connections
     connection_id = ws_connections.max_row
     ws_connections.append([
         connection_id,
         f"Rule_{uid}",
         "",
-        uid,
+        uid,  # W polu "Application name" wpisujemy identyfikator reguły
         ";".join(src_ids),
         ";".join(service_ids),
         ";".join(dest_ids)
     ])
+
     rule_count += 1
 
-# === Zapisanie pliku Excel ===
+# ====================================================
+# ZAPIS DO PLIKU EXCEL
+# ====================================================
 wb.save("import_applications_template_modified.xlsx")
 print("Zapisano zmiany do import_applications_template_modified.xlsx")
