@@ -29,9 +29,14 @@ connections_id_counter = 1
 servers_sheet = None
 services_sheet = None
 connections_sheet = None
-current_row = 2            # Arkusz "servers" – wiersze od 2
+current_row = 2            # Arkusz "servers" – wiersze zaczynają się od 2
 current_row_services = 257 # Arkusz "services" – nowe rekordy dodajemy od wiersza 257
 current_row_connections = 2# Arkusz "connections" – nagłówki w wierszu 1
+
+# ===============================
+# FUNKCJA NORMALIZUJĄCA KLUCZ
+def normalize_key(key):
+    return key.strip().lower() if key else ""
 
 # ===============================
 # POMOCNICZA FUNKCJA DO SPRAWDZANIA ZEWNĘTRZNYCH SŁOWNIKÓW
@@ -39,7 +44,7 @@ def get_external_id(key_norm, external_dict):
     if not isinstance(external_dict, dict):
         return None
     for k, v in external_dict.items():
-        if k.strip().lower() == key_norm:
+        if normalize_key(k) == key_norm:
             return v
     return None
 
@@ -188,7 +193,7 @@ def process_service(service_id, securetrack_base, username, password):
         return dup_by_details
 
     if service_type == "group":
-        unique_key = service_name
+        unique_key = service_name  # Dla grup używamy nazwy
         member_ids = []
         for member in service_elem.findall('member'):
             member_id_elem = member.find('id')
@@ -206,10 +211,10 @@ def process_service(service_id, securetrack_base, username, password):
         }
         write_service_record(record)
         service_id_by_obj[service_id] = record["id"]
-        service_details_to_id[service_name.strip().lower()] = record["id"]
+        service_details_to_id[normalize_key(service_name)] = record["id"]
         return record["id"]
     else:
-        unique_key = service_name if details_value != "" else service_name
+        unique_key = service_name if details_value == "" else details_value
         record = {
             "name": service_name,
             "details": details_value,
@@ -218,9 +223,9 @@ def process_service(service_id, securetrack_base, username, password):
         }
         write_service_record(record)
         service_id_by_obj[service_id] = record["id"]
-        service_details_to_id[service_name.strip().lower()] = record["id"]
+        service_details_to_id[normalize_key(service_name)] = record["id"]
         if details_value.strip():
-            service_details_to_id[details_value.strip().lower()] = record["id"]
+            service_details_to_id[normalize_key(details_value)] = record["id"]
         return record["id"]
 
 # ===============================
@@ -237,24 +242,26 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
     type_val = type_elem.text.strip().lower() if type_elem is not None and type_elem.text else "unknown"
     name_elem = net_obj.find('name')
     obj_name = name_elem.text.strip() if name_elem is not None and name_elem.text else "unknown"
+
+    # Dla grup używamy nazwy, dla innych: jeśli details_value jest niepuste, używamy go, w przeciwnym razie nazwy.
     if type_val == "group":
         unique_key = obj_name
     else:
         unique_key = details_value if details_value.strip() != "" else obj_name
 
-    if unique_key in server_details_to_id:
-        return server_details_to_id[unique_key]
+    norm_key = normalize_key(unique_key)
+    if norm_key in server_details_to_id:
+        return server_details_to_id[norm_key]
 
-    # Jeśli obiekt nie jest grupą, nawet jeśli details jest puste, dodajemy go – ale najpierw sprawdzamy secureapp
-    key_norm = unique_key.strip().lower()
-    if key_norm:
-        ext_id = get_external_id(key_norm, secureapp_cmdb)
+    # Sprawdzamy w zewnętrznych słownikach secureapp – używamy znormalizowanego klucza
+    if norm_key:
+        ext_id = get_external_id(norm_key, secureapp_cmdb)
         if ext_id is not None:
-            print(f"[INFO] External server found for key '{key_norm}' in secureapp_cmdb: {ext_id}")
+            print(f"[INFO] External server found for key '{norm_key}' in secureapp_cmdb: {ext_id}")
             return ext_id
-        ext_id = get_external_id(key_norm, secureapp_nat)
+        ext_id = get_external_id(norm_key, secureapp_nat)
         if ext_id is not None:
-            print(f"[INFO] External server found for key '{key_norm}' in secureapp_nat: {ext_id}")
+            print(f"[INFO] External server found for key '{norm_key}' in secureapp_nat: {ext_id}")
             return ext_id
 
     if type_val == "group":
@@ -276,7 +283,7 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
         }
         write_record_to_sheet(record)
         server_id_by_obj[obj_id] = record["id"]
-        server_details_to_id[unique_key] = record["id"]
+        server_details_to_id[norm_key] = record["id"]
         return record["id"]
     else:
         rec_name = obj_name if obj_name else details_value
@@ -289,7 +296,7 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
         }
         write_record_to_sheet(record)
         server_id_by_obj[obj_id] = record["id"]
-        server_details_to_id[unique_key] = record["id"]
+        server_details_to_id[norm_key] = record["id"]
         return record["id"]
 
 # ===============================
@@ -331,16 +338,15 @@ def process_connection(rule_elem, securetrack_base, username, password, secureap
     write_connection_record(record)
 
 # ===============================
-# FUNKCJE DLA OBIEKTÓW SIECIOWYCH W REGUŁACH – iterujemy przez WSZYSTKIE elementy <id> wewnątrz każdego elementu (src/dst)
+# FUNKCJE DLA OBIEKTÓW SIECIOWYCH W REGUŁACH – iterujemy przez WSZYSTKIE elementy <id> w danym polu
 def process_rule_networks(rule_elem, securetrack_base, username, password, secureapp_cmdb, secureapp_nat, field):
     ids = []
-    # Iterujemy przez wszystkie elementy o podanym polu (np. "src_network")
     for net_elem in rule_elem.findall(field):
-        # Iterujemy przez wszystkie <id> wewnątrz danego elementu
         for id_elem in net_elem.findall('id'):
             if id_elem is not None and id_elem.text:
                 obj_id = id_elem.text.strip()
                 res = process_object(obj_id, securetrack_base, username, password, secureapp_cmdb, secureapp_nat)
+                # Jeśli nie udało się znaleźć ID lokalnie, spróbuj ponownie zewnętrznie
                 if res is None:
                     net_obj = get_network_object_by_id(obj_id, securetrack_base, username, password)
                     details_value, from_class_name = resolve_network_object_address(net_obj)
@@ -348,12 +354,12 @@ def process_rule_networks(rule_elem, securetrack_base, username, password, secur
                         unique_key = net_obj.find('name').text.strip() if net_obj.find('name') is not None else ""
                     else:
                         unique_key = details_value
-                    key_norm = unique_key.strip().lower()
-                    found = get_external_id(key_norm, secureapp_cmdb)
+                    norm_key = normalize_key(unique_key)
+                    found = get_external_id(norm_key, secureapp_cmdb)
                     if found is None:
-                        found = get_external_id(key_norm, secureapp_nat)
-                    if found is None and unique_key in server_details_to_id:
-                        found = server_details_to_id[unique_key]
+                        found = get_external_id(norm_key, secureapp_nat)
+                    if found is None and norm_key in server_details_to_id:
+                        found = server_details_to_id[norm_key]
                     res = found
                 if res is not None:
                     ids.append(str(res))
