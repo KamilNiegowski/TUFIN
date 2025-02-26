@@ -4,7 +4,6 @@ import xml.etree.ElementTree as ET
 import urllib3
 import openpyxl
 import sys
-import xmltodict  # dodany import do przekształcania XML na dict
 
 # Wyłączenie ostrzeżeń o braku weryfikacji SSL
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -54,47 +53,49 @@ def get_external_id(key_norm, external_dict):
 def process_external_servers(secureapp_cmdb_url, secureapp_nat_url, username, password):
     global servers_sheet, current_row, server_details_to_id
 
-    # Pobieramy dane z API secureapp_cmdb (zwrot w formacie XML)
+    # Pobieramy dane z API secureapp_cmdb (XML)
     resp_cmdb = requests.get(secureapp_cmdb_url, auth=(username, password), verify=False)
     resp_cmdb.raise_for_status()
-    data_cmdb = xmltodict.parse(resp_cmdb.content)  # parsowanie XML na dict
-    objs_cmdb = data_cmdb.get("network_objects", {}).get("network_object", [])
-    if not isinstance(objs_cmdb, list):
-        objs_cmdb = [objs_cmdb]
-    for obj in objs_cmdb:
-        key = obj.get("name", "")
-        ext_id = obj.get("id", "")
-        record = {
-            "name": key,
-            "details": obj.get("ip", ""),  # wykorzystujemy IP jako szczegóły, jeśli dostępne
-            "comment": obj.get("comment", ""),
-            "member id": "",
-            "application name": "secureapp_cmdb"
-        }
-        write_external_record_to_sheet(record, ext_id, "secureapp_cmdb")
-        norm_key = normalize_key(key)
-        server_details_to_id[norm_key] = ext_id
+    root_cmdb = ET.fromstring(resp_cmdb.content)
+    network_objects_cmdb = root_cmdb.find("network_objects")
+    if network_objects_cmdb is not None:
+        for net_obj in network_objects_cmdb.findall("network_object"):
+            ext_id = net_obj.findtext("id", default="").strip()
+            key = net_obj.findtext("name", default="").strip()
+            ip = net_obj.findtext("ip", default="").strip()  # wykorzystujemy IP jako szczegóły
+            comment = net_obj.findtext("comment", default="").strip()
+            record = {
+                "name": key,
+                "details": ip,
+                "comment": comment,
+                "member id": "",
+                "application name": "secureapp_cmdb"
+            }
+            write_external_record_to_sheet(record, ext_id, "secureapp_cmdb")
+            norm_key = normalize_key(key)
+            server_details_to_id[norm_key] = ext_id
 
-    # Pobieramy dane z API secureapp_nat (również zwracane jako XML)
+    # Pobieramy dane z API secureapp_nat (XML)
     resp_nat = requests.get(secureapp_nat_url, auth=(username, password), verify=False)
     resp_nat.raise_for_status()
-    data_nat = xmltodict.parse(resp_nat.content)
-    objs_nat = data_nat.get("network_objects", {}).get("network_object", [])
-    if not isinstance(objs_nat, list):
-        objs_nat = [objs_nat]
-    for obj in objs_nat:
-        key = obj.get("name", "")
-        ext_id = obj.get("id", "")
-        record = {
-            "name": key,
-            "details": obj.get("ip", ""),
-            "comment": obj.get("comment", ""),
-            "member id": "",
-            "application name": "secureapp_nat"
-        }
-        write_external_record_to_sheet(record, ext_id, "secureapp_nat")
-        norm_key = normalize_key(key)
-        server_details_to_id[norm_key] = ext_id
+    root_nat = ET.fromstring(resp_nat.content)
+    network_objects_nat = root_nat.find("network_objects")
+    if network_objects_nat is not None:
+        for net_obj in network_objects_nat.findall("network_object"):
+            ext_id = net_obj.findtext("id", default="").strip()
+            key = net_obj.findtext("name", default="").strip()
+            ip = net_obj.findtext("ip", default="").strip()
+            comment = net_obj.findtext("comment", default="").strip()
+            record = {
+                "name": key,
+                "details": ip,
+                "comment": comment,
+                "member id": "",
+                "application name": "secureapp_nat"
+            }
+            write_external_record_to_sheet(record, ext_id, "secureapp_nat")
+            norm_key = normalize_key(key)
+            server_details_to_id[norm_key] = ext_id
 
 # ===============================
 # FUNKCJE POMOCNICZE DLA OBIEKTÓW SIECIOWYCH (servers)
