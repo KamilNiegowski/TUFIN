@@ -45,23 +45,42 @@ def normalize_key(key):
 
 # ===============================
 # FUNKCJA BUDUJĄCA GLOBALNY external_dict
-def build_external_dict(secureapp_data, source_name):
+def build_external_dict(secureapp_cmdb, secureapp_nat):
     ext = {}
-    # Zakładamy, że dane mają strukturę: {"network_objects": {"network_object": [list_of_objects]}}
-    try:
-        objs = secureapp_data.get("network_objects", {}).get("network_object", [])
-        # Upewnij się, że mamy listę
-        if not isinstance(objs, list):
-            objs = [objs]
-        for obj in objs:
-            # Używamy pola "ip" jako klucza, jeśli istnieje, w przeciwnym razie "name"
+    # Jeśli secureapp_cmdb nie jest dict, spróbujmy go sparsować tylko jeśli wygląda jak JSON
+    if not isinstance(secureapp_cmdb, dict):
+        if secureapp_cmdb.strip()[0] in ('{','['):
+            try:
+                secureapp_cmdb = json.loads(secureapp_cmdb)
+            except Exception as e:
+                print(f"[ERROR] secureapp_CMDB nie jest poprawnym JSON: {e}")
+                secureapp_cmdb = {}
+        else:
+            print("[WARNING] secureapp_CMDB nie zaczyna się od '{' ani '['. Pomijam.")
+            secureapp_cmdb = {}
+    if not isinstance(secureapp_nat, dict):
+        if secureapp_nat.strip()[0] in ('{','['):
+            try:
+                secureapp_nat = json.loads(secureapp_nat)
+            except Exception as e:
+                print(f"[ERROR] secureapp_NAT nie jest poprawnym JSON: {e}")
+                secureapp_nat = {}
+        else:
+            print("[WARNING] secureapp_NAT nie zaczyna się od '{' ani '['. Pomijam.")
+            secureapp_nat = {}
+
+    if isinstance(secureapp_cmdb, dict):
+        # Zakładamy, że struktura: {"network_objects": {"network_object": [list_of_objects]}}
+        for obj in secureapp_cmdb.get("network_objects", {}).get("network_object", []):
             key = obj.get("ip", "") or obj.get("name", "")
             norm = normalize_key(key)
-            # Dla naszych celów:
-            # ID – obj["id"], Name – obj["name"], Details – key
-            ext[norm] = (obj.get("id"), obj.get("name", ""), key, source_name)
-    except Exception as e:
-        print(f"[ERROR] Błąd przy budowaniu external_dict z {source_name}: {e}")
+            ext[norm] = (obj.get("id"), obj.get("name", ""), key, "secureapp_cmdb")
+    if isinstance(secureapp_nat, dict):
+        for obj in secureapp_nat.get("network_objects", {}).get("network_object", []):
+            key = obj.get("ip", "") or obj.get("name", "")
+            norm = normalize_key(key)
+            if norm not in ext:
+                ext[norm] = (obj.get("id"), obj.get("name", ""), key, "secureapp_nat")
     return ext
 
 # ===============================
@@ -403,7 +422,7 @@ def process_connection(rule_elem, securetrack_base, username, password, secureap
     write_connection_record(record)
 
 # ===============================
-# FUNKCJE DLA OBIEKTÓW SIECIOWYCH W REGUŁACH – iterujemy przez WSZYSTKIE elementy <id> wewnątrz danego pola (src_network/dst_network)
+# FUNKCJE DLA OBIEKTÓW SIECIOWYCH W REGUŁACH – iterujemy przez WSZYSTKIE elementy <id> w danym polu (src_network/dst_network)
 def process_rule_networks(rule_elem, securetrack_base, username, password, secureapp_cmdb, secureapp_nat, field):
     ids = []
     for net_elem in rule_elem.findall(field):
@@ -474,7 +493,7 @@ def main():
     ext_dict = build_external_dict(secureapp_cmdb, secureapp_nat)
 
     wb = openpyxl.load_workbook("import_applications_template.xlsx")
-    # Zapisujemy external dictionary do nowego arkusza
+    # Zapisujemy external dictionary do arkusza "external dictionary"
     if "external dictionary" in wb.sheetnames:
         external_dict_sheet = wb["external dictionary"]
     else:
