@@ -35,7 +35,7 @@ current_row_services = 257 # Arkusz "services" – nowe rekordy będą wstawiane
 current_row_connections = 2# Arkusz "connections" – nagłówki w wierszu 1
 
 # ===============================
-# POMOCNICZA FUNKCJA DO SPRAWDZANIA Z EWENTUALNYCH ZEWNĘTRZNYCH SŁOWNIKÓW
+# POMOCNICZA FUNKCJA DO SPRAWDZANIA ZEWNĘTRZNYCH SŁOWNIKÓW
 def get_external_id(key_norm, external_dict):
     if not isinstance(external_dict, dict):
         return None
@@ -244,14 +244,16 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
     if unique_key in server_details_to_id:
         return server_details_to_id[unique_key]
 
-    # Sprawdzamy w zewnętrznych słownikach secureapp – jeśli adres (details_value) już istnieje, zwracamy jego ID
+    # Sprawdzamy w zewnętrznych słownikach secureapp – jeśli dany adres (details_value) już istnieje, logujemy i zwracamy ID
     key_norm = details_value.strip().lower()
     if key_norm:
         ext_id = get_external_id(key_norm, secureapp_cmdb)
         if ext_id is not None:
+            print(f"[INFO] External server found in secureapp_cmdb for key '{key_norm}': {ext_id}")
             return ext_id
         ext_id = get_external_id(key_norm, secureapp_nat)
         if ext_id is not None:
+            print(f"[INFO] External server found in secureapp_nat for key '{key_norm}': {ext_id}")
             return ext_id
 
     if type_val == "group":
@@ -277,13 +279,15 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
         return record["id"]
     else:
         rec_name = obj_name if obj_name else details_value
-        # Przed dodaniem nowego rekordu, sprawdzamy jeszcze raz w secureapp
+        # Jeszcze raz sprawdzamy przed dodaniem
         if key_norm:
             ext_id = get_external_id(key_norm, secureapp_cmdb)
             if ext_id is not None:
+                print(f"[INFO] External server (pre-add) found in secureapp_cmdb for key '{key_norm}': {ext_id}")
                 return ext_id
             ext_id = get_external_id(key_norm, secureapp_nat)
             if ext_id is not None:
+                print(f"[INFO] External server (pre-add) found in secureapp_nat for key '{key_norm}': {ext_id}")
                 return ext_id
         record = {
             "name": rec_name,
