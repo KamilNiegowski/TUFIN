@@ -12,7 +12,7 @@ urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 # GLOBALNE ZMIENNE DLA OBIEKTÓW SIECIOWYCH (servers)
 servers_added_id = 3
 server_id_by_obj = {}
-server_details_to_id = {}
+server_details_to_id = {}  # Będzie zawierać klucze zarówno dla details jak i name
 
 # ===============================
 # GLOBALNE ZMIENNE DLA USŁUG (services)
@@ -39,7 +39,18 @@ def normalize_key(key):
     return key.strip().lower() if key else ""
 
 # ===============================
-# POMOCNICZA FUNKCJA DO SPRAWDZANIA ZEWNĘTRZNYCH SŁOWNIKÓW
+# Funkcja pomocnicza: sprawdza czy rekord już istnieje – najpierw po details, potem po name.
+def get_existing_server_id(details, name):
+    norm_details = normalize_key(details)
+    norm_name = normalize_key(name)
+    if norm_details and norm_details in server_details_to_id:
+        return server_details_to_id[norm_details]
+    elif norm_name and norm_name in server_details_to_id:
+        return server_details_to_id[norm_name]
+    return None
+
+# ===============================
+# POMOCNICZA FUNKCJA DO SPRAWDZANIA ZEWNĘTRZNYCH SŁOWNIKÓW (niezmieniona)
 def get_external_id(key_norm, external_dict):
     if not isinstance(external_dict, dict):
         return None
@@ -58,7 +69,6 @@ def process_external_servers(secureapp_cmdb_url, secureapp_nat_url, username, pa
         resp = requests.get(url, auth=(username, password), verify=False)
         resp.raise_for_status()
         root = ET.fromstring(resp.content)
-        # Jeśli główny tag nie jest "network_objects", spróbuj go wyszukać
         if root.tag.lower() != "network_objects":
             network_objects = root.find("network_objects")
         else:
@@ -69,26 +79,32 @@ def process_external_servers(secureapp_cmdb_url, secureapp_nat_url, username, pa
             for net_obj in objects:
                 ext_id = net_obj.findtext("id", default="").strip()
                 key = net_obj.findtext("name", default="").strip()
-                ip = net_obj.findtext("ip", default="").strip()  # wykorzystujemy IP jako szczegóły
+                ip = net_obj.findtext("ip", default="").strip()  # pole details – np. adres IP
                 comment = net_obj.findtext("comment", default="").strip()
-                record = {
-                    "name": key,
-                    "details": ip,
-                    "comment": comment,
-                    "member id": "",
-                    "application name": app_source
-                }
-                write_external_record_to_sheet(record, ext_id, app_source)
-                norm_key = normalize_key(key)
-                server_details_to_id[norm_key] = ext_id
-                count += 1
+                # Sprawdzamy czy rekord już istnieje – najpierw po ip, potem po nazwie
+                existing = get_existing_server_id(ip, key)
+                if existing is None:
+                    record = {
+                        "name": key,
+                        "details": ip,
+                        "comment": comment,
+                        "member id": "",
+                        "application name": app_source
+                    }
+                    write_external_record_to_sheet(record, ext_id, app_source)
+                    # Aktualizujemy globalny słownik – zapisujemy pod kluczem details (jeśli dostępne) oraz name
+                    if ip:
+                        server_details_to_id[normalize_key(ip)] = ext_id
+                    if key:
+                        server_details_to_id[normalize_key(key)] = ext_id
+                    count += 1
         return count, len(objects)
 
     cmdb_count, cmdb_total = process_source(secureapp_cmdb_url, "secureapp_cmdb")
     nat_count, nat_total = process_source(secureapp_nat_url, "secureapp_nat")
 
-    print(f"Pobrano {cmdb_count} obiektów z secureapp_cmdb (dostępnych: {cmdb_total})")
-    print(f"Pobrano {nat_count} obiektów z secureapp_nat (dostępnych: {nat_total})")
+    print(f"Pobrano {cmdb_count} nowych obiektów z secureapp_cmdb (dostępnych: {cmdb_total})")
+    print(f"Pobrano {nat_count} nowych obiektów z secureapp_nat (dostępnych: {nat_total})")
 
 # ===============================
 # FUNKCJE POMOCNICZE DLA OBIEKTÓW SIECIOWYCH (servers)
@@ -298,14 +314,10 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb_
     name_elem = net_obj.find('name')
     obj_name = name_elem.text.strip() if name_elem is not None and name_elem.text else "unknown"
 
-    unique_key = obj_name if type_val == "group" else (details_value if details_value.strip() != "" else obj_name)
-    norm_key = normalize_key(unique_key)
-    if norm_key in server_details_to_id:
-        return server_details_to_id[norm_key]
-
-    found = server_details_to_id.get(norm_key)
-    if found is not None:
-        return found
+    # Sprawdzamy, czy rekord już istnieje – najpierw po details, potem po nazwie
+    existing = get_existing_server_id(details_value, obj_name)
+    if existing is not None:
+        return existing
 
     if type_val == "group":
         member_ids = []
@@ -326,7 +338,11 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb_
         }
         write_record_to_sheet(record)
         server_id_by_obj[obj_id] = record["id"]
-        server_details_to_id[norm_key] = record["id"]
+        # Zapisujemy zarówno details jak i name jako klucze
+        if details_value:
+            server_details_to_id[normalize_key(details_value)] = record["id"]
+        if obj_name:
+            server_details_to_id[normalize_key(obj_name)] = record["id"]
         return record["id"]
     else:
         rec_name = obj_name if obj_name else details_value
@@ -339,7 +355,10 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb_
         }
         write_record_to_sheet(record)
         server_id_by_obj[obj_id] = record["id"]
-        server_details_to_id[norm_key] = record["id"]
+        if details_value:
+            server_details_to_id[normalize_key(details_value)] = record["id"]
+        if obj_name:
+            server_details_to_id[normalize_key(obj_name)] = record["id"]
         return record["id"]
 
 # ===============================
@@ -390,9 +409,8 @@ def process_rule_networks(rule_elem, securetrack_base, username, password, secur
                 if res is None:
                     net_obj = get_network_object_by_id(obj_id, securetrack_base, username, password)
                     details_value, from_class_name = resolve_network_object_address(net_obj)
-                    unique_key = (net_obj.find('name').text.strip() if net_obj.find('name') is not None else details_value)
-                    norm_key = normalize_key(unique_key)
-                    res = server_details_to_id.get(norm_key)
+                    name_val = net_obj.find('name').text.strip() if net_obj.find('name') is not None else details_value
+                    res = get_existing_server_id(details_value, name_val)
                 if res is not None:
                     ids.append(str(res))
     return ";".join(ids)
@@ -433,8 +451,11 @@ def main():
     current_row_services = 257
     current_row_connections = 2
 
-    # Pobieramy obiekty z API secureapp_cmdb oraz secureapp_nat i wyświetlamy liczbę pobranych obiektów
+    # Najpierw pobieramy obiekty z API secureapp_cmdb oraz secureapp_nat
     process_external_servers(secureapp_cmdb_url, secureapp_nat_url, username, password)
+    # Zapisujemy arkusz od razu po pobraniu obiektów
+    wb.save("import_applications_template_modified.xlsx")
+    print("Obiekty z API zostały pobrane i zapisane do pliku.")
 
     # Przetwarzanie reguł
     rules_url = f"{securetrack_base}/rules"
