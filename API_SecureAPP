@@ -71,6 +71,7 @@ def get_network_object_by_id(obj_id, securetrack_base, username, password):
 def resolve_network_object_address(net_obj_elem):
     obtained_from_class_name = False
     name_elem = net_obj_elem.find('name')
+    # Jeżeli nazwa to "any" lub "all", zwracamy domyślny zakres
     if name_elem is not None and name_elem.text and name_elem.text.strip().lower() in ("any", "all"):
         return ("10.0.0.0/8", False)
     type_elem = net_obj_elem.find('type')
@@ -116,6 +117,7 @@ def write_record_to_sheet(record):
     current_row += 1
     servers_added_id += 1
 
+# Funkcja do zapisu rekordu, gdy obiekt pochodzi z zewnętrznego słownika
 def write_external_record_to_sheet(record, ext_id, ext_source):
     global current_row, servers_sheet
     record["id"] = ext_id
@@ -133,7 +135,7 @@ def write_external_record_to_sheet(record, ext_id, ext_source):
     current_row += 1
 
 # ===============================
-# FUNKCJE DLA USŁUG (services)
+# FUNKCJE DLA USŁUG (services) – działają analogicznie (bez modyfikacji dotyczących external)
 def get_service_by_id(service_id, securetrack_base, username, password):
     url = f"{securetrack_base}/services/{service_id}"
     resp = requests.get(url, auth=(username, password), verify=False)
@@ -230,7 +232,7 @@ def process_service(service_id, securetrack_base, username, password):
         service_details_to_id[normalize_key(service_name)] = record["id"]
         return record["id"]
     else:
-        unique_key = service_name if details_value == "" else details_value
+        unique_key = service_name if details_value != "" else service_name
         record = {
             "name": service_name,
             "details": details_value,
@@ -258,6 +260,7 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
     type_val = type_elem.text.strip().lower() if type_elem is not None and type_elem.text else "unknown"
     name_elem = net_obj.find('name')
     obj_name = name_elem.text.strip() if name_elem is not None and name_elem.text else "unknown"
+
     if type_val == "group":
         unique_key = obj_name
     else:
@@ -267,7 +270,7 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
     if norm_key in server_details_to_id:
         return server_details_to_id[norm_key]
 
-    # Sprawdzamy w zewnętrznych słownikach secureapp – jeżeli klucz istnieje, zapisujemy rekord z zewnętrznym ID
+    # Sprawdzamy w zewnętrznych słownikach secureapp
     if norm_key:
         ext_id = get_external_id(norm_key, secureapp_cmdb)
         if ext_id is not None:
@@ -296,7 +299,6 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
             server_details_to_id[norm_key] = ext_id
             return ext_id
 
-    # Jeśli nie znaleziono zewnętrznego ID – dodajemy obiekt lokalnie
     if type_val == "group":
         member_ids = []
         for member in net_obj.findall('member'):
@@ -371,7 +373,7 @@ def process_connection(rule_elem, securetrack_base, username, password, secureap
     write_connection_record(record)
 
 # ===============================
-# FUNKCJE DLA OBIEKTÓW SIECIOWYCH W REGUŁACH – iterujemy przez WSZYSTKIE elementy <id> w danym polu
+# FUNKCJE DLA OBIEKTÓW SIECIOWYCH W REGUŁACH – iterujemy przez WSZYSTKIE elementy <id> wewnątrz danego pola
 def process_rule_networks(rule_elem, securetrack_base, username, password, secureapp_cmdb, secureapp_nat, field):
     ids = []
     for net_elem in rule_elem.findall(field):
@@ -379,6 +381,7 @@ def process_rule_networks(rule_elem, securetrack_base, username, password, secur
             if id_elem is not None and id_elem.text:
                 obj_id = id_elem.text.strip()
                 res = process_object(obj_id, securetrack_base, username, password, secureapp_cmdb, secureapp_nat)
+                # Jeśli nie udało się uzyskać ID przez process_object, próbujemy ponownie wyszukać w secureapp
                 if res is None:
                     net_obj = get_network_object_by_id(obj_id, securetrack_base, username, password)
                     details_value, from_class_name = resolve_network_object_address(net_obj)
