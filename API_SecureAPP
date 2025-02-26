@@ -11,9 +11,11 @@ urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 # GLOBALNE ZMIENNE DLA OBIEKTÓW SIECIOWYCH (servers)
 servers_added_id = 3
 server_id_by_obj = {}
-# Lokalny cache – słownik, który ewentualnie można używać do zapamiętywania wyników zapytań,
-# ale głównym celem jest wykonywanie zapytań na żywo
+# Lokalny cache rekordów zapisanych w arkuszu (tworzony podczas przetwarzania reguł)
 server_details_to_id = {}
+
+# GLOBALNY CACHE zewnętrznych obiektów pobranych z API
+external_servers = {}  # Klucze: znormalizowane wartości details oraz name, wartość: ext_id
 
 # GLOBALNE ZMIENNE DLA USŁUG (services)
 services_added_id = 16430
@@ -27,52 +29,76 @@ connections_id_counter = 1
 servers_sheet = None
 services_sheet = None
 connections_sheet = None
-current_row = 2            # arkusz "servers", wiersze od 2
-current_row_services = 257 # arkusz "services"
+current_row = 2            # arkusz "servers" – wiersze od 2
+current_row_services = 257 # arkusz "services" – nowe rekordy od wiersza 257
 current_row_connections = 2# arkusz "connections" – nagłówki w wierszu 1
 
-# Funkcja normalizująca – usuwa białe znaki, zmienia na małe litery
+# -------------------------------------------------------------------------------
+# Funkcja normalizująca – usuwa białe znaki i zmienia tekst na małe litery
 def normalize_key(key):
     return key.strip().lower() if key else ""
 
-# ------------------------------------------------------------------------------
-# Funkcje do odpytania zewnętrznych API na żywo
-# ------------------------------------------------------------------------------
-def query_external_source(url, details, name, username, password):
-    """Wysyła zapytanie do podanego API (URL), parsuje odpowiedź XML i szuka obiektu,
-    którego pole 'ip' (details) lub 'name' pasuje (sprawdzane najpierw po details)."""
-    try:
-        resp = requests.get(url, auth=(username, password), verify=False)
-        resp.raise_for_status()
-    except Exception as e:
-        print(f"Błąd przy zapytaniu do {url}: {e}")
-        return None
-    root = ET.fromstring(resp.content)
-    if root.tag.lower() != "network_objects":
-        network_objects = root.find("network_objects")
-    else:
-        network_objects = root
-    if network_objects is not None:
-        for net_obj in network_objects.findall("network_object"):
-            ext_id = net_obj.findtext("id", default="").strip()
-            obj_details = net_obj.findtext("ip", default="").strip()
-            obj_name = net_obj.findtext("name", default="").strip()
-            if normalize_key(obj_details) == normalize_key(details) and details:
-                return ext_id
-            if normalize_key(obj_name) == normalize_key(name) and name:
-                return ext_id
+# -------------------------------------------------------------------------------
+# Funkcja pomocnicza: sprawdza, czy rekord już istnieje lokalnie (przez cache)
+def get_existing_server_id(details, name):
+    if details:
+        ext_id = server_details_to_id.get(normalize_key(details))
+        if ext_id:
+            return ext_id
+    if name:
+        ext_id = server_details_to_id.get(normalize_key(name))
+        if ext_id:
+            return ext_id
     return None
 
-def query_external_object(details, name, secureapp_cmdb_url, secureapp_nat_url, username, password):
-    """Odpytuje oba API – secureapp_cmdb oraz secureapp_nat – i zwraca ID, jeśli znajdzie pasujący obiekt."""
-    ext_id = query_external_source(secureapp_cmdb_url, details, name, username, password)
-    if ext_id:
-        return ext_id
-    return query_external_source(secureapp_nat_url, details, name, username, password)
+# -------------------------------------------------------------------------------
+# Funkcja ładująca zewnętrzne obiekty z API do pamięci (cache)
+def load_external_servers(secureapp_cmdb_url, secureapp_nat_url, username, password):
+    global external_servers
+    def process_source(url):
+        servers = {}
+        try:
+            resp = requests.get(url, auth=(username, password), verify=False)
+            resp.raise_for_status()
+            root = ET.fromstring(resp.content)
+            if root.tag.lower() != "network_objects":
+                network_objects = root.find("network_objects")
+            else:
+                network_objects = root
+            if network_objects is not None:
+                for net_obj in network_objects.findall("network_object"):
+                    ext_id = net_obj.findtext("id", default="").strip()
+                    key = net_obj.findtext("name", default="").strip()
+                    details = net_obj.findtext("ip", default="").strip()  # zakładamy, że to adres IP
+                    if details:
+                        servers[normalize_key(details)] = ext_id
+                    if key:
+                        servers[normalize_key(key)] = ext_id
+        except Exception as e:
+            print(f"Błąd podczas pobierania z {url}: {e}")
+        return servers
 
-# ------------------------------------------------------------------------------
-# Funkcje pomocnicze związane z przetwarzaniem obiektów sieciowych i zapisem do arkusza
-# ------------------------------------------------------------------------------
+    servers_cmdb = process_source(secureapp_cmdb_url)
+    servers_nat = process_source(secureapp_nat_url)
+    # Łączymy oba słowniki – jeśli klucze się powtarzają, preferujemy te z API NAT (możesz zmienić kolejność)
+    external_servers = {**servers_cmdb, **servers_nat}
+    print(f"Łącznie pobrano {len(external_servers)} kluczy zewnętrznych (cache) z API.")
+
+# -------------------------------------------------------------------------------
+# Funkcja pomocnicza do sprawdzania cache zewnętrznego
+def get_cached_external_id(details, name):
+    if details:
+        ext_id = external_servers.get(normalize_key(details))
+        if ext_id:
+            return ext_id
+    if name:
+        ext_id = external_servers.get(normalize_key(name))
+        if ext_id:
+            return ext_id
+    return None
+
+# -------------------------------------------------------------------------------
+# Funkcje związane z przetwarzaniem obiektów sieciowych oraz zapisem do arkusza
 def netmask_to_prefix(netmask):
     parts = netmask.split('.')
     if len(parts) != 4:
@@ -139,24 +165,8 @@ def write_record_to_sheet(record):
     current_row += 1
     servers_added_id += 1
 
-def write_service_record(record):
-    global current_row_services, services_sheet, services_added_id
-    record["id"] = services_added_id
-    row_data = [
-        record.get("id"),
-        record.get("name"),
-        record.get("details"),
-        record.get("comment"),
-        record.get("member id")
-    ]
-    for col_index, value in enumerate(row_data, start=1):
-        services_sheet.cell(row=current_row_services, column=col_index, value=value)
-    current_row_services += 1
-    services_added_id += 1
-
-# ------------------------------------------------------------------------------
-# Funkcje związane z przetwarzaniem usług – bez zmian
-# ------------------------------------------------------------------------------
+# -------------------------------------------------------------------------------
+# Funkcje związane z przetwarzaniem usług – pozostają bez zmian
 def get_service_by_id(service_id, securetrack_base, username, password):
     url = f"{securetrack_base}/services/{service_id}"
     resp = requests.get(url, auth=(username, password), verify=False)
@@ -173,7 +183,7 @@ def resolve_service_details(service_elem):
         return ("", "unknown", None)
     service_type = type_elem.text.strip().lower()
     name_elem = service_elem.find('name')
-    service_name = name_elem.text.strip() if name_elem is not None and name_elem.text else "unknown"
+    service_name = name_elem.text.strip() if (name_elem is not None and name_elem.text) else "unknown"
     if service_type in ("udp_service", "tcp_service"):
         protocol = "udp" if service_type == "udp_service" else "tcp"
         min_elem = service_elem.find('min')
@@ -197,6 +207,21 @@ def find_duplicate_in_services_sheet(unique_key):
         if row[2] and row[2].strip().lower() == unique_key.strip().lower():
             return row[0]
     return None
+
+def write_service_record(record):
+    global current_row_services, services_sheet, services_added_id
+    record["id"] = services_added_id
+    row_data = [
+        record.get("id"),
+        record.get("name"),
+        record.get("details"),
+        record.get("comment"),
+        record.get("member id")
+    ]
+    for col_index, value in enumerate(row_data, start=1):
+        services_sheet.cell(row=current_row_services, column=col_index, value=value)
+    current_row_services += 1
+    services_added_id += 1
 
 def process_service(service_id, securetrack_base, username, password):
     global services_added_id, service_id_by_obj, service_details_to_id
@@ -249,9 +274,8 @@ def process_service(service_id, securetrack_base, username, password):
             service_details_to_id[normalize_key(details_value)] = record["id"]
         return record["id"]
 
-# ------------------------------------------------------------------------------
-# Funkcje dla przetwarzania obiektów sieciowych w regułach
-# ------------------------------------------------------------------------------
+# -------------------------------------------------------------------------------
+# Funkcja przetwarzająca obiekty sieciowe (w regułach)
 def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb_url, secureapp_nat_url):
     net_obj = get_network_object_by_id(obj_id, securetrack_base, username, password)
     if net_obj is None:
@@ -260,14 +284,19 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb_
     if details_value is None:
         details_value = ""
     name_elem = net_obj.find('name')
-    obj_name = name_elem.text.strip() if name_elem is not None and name_elem.text else "unknown"
+    obj_name = name_elem.text.strip() if (name_elem is not None and name_elem.text) else "unknown"
 
-    # Zamiast sprawdzać tylko lokalny cache, odpytujemy API "na żywo"
-    ext_id = query_external_object(details_value, obj_name, secureapp_cmdb_url, secureapp_nat_url, username, password)
-    if ext_id is not None:
+    # Najpierw sprawdzamy, czy rekord już istnieje lokalnie – po details, potem po name
+    existing = get_existing_server_id(details_value, obj_name)
+    if existing is not None:
+        return existing
+
+    # Następnie sprawdzamy, czy obiekt jest w cache zewnętrznym
+    ext_id = get_cached_external_id(details_value, obj_name)
+    if ext_id:
         return ext_id
 
-    # Jeśli nie znaleziono – tworzymy nowy rekord lokalnie
+    # Jeśli nie znaleziono, tworzymy nowy rekord lokalnie
     if net_obj.find('type') is not None and net_obj.find('type').text.strip().lower() == "group":
         member_ids = []
         for member in net_obj.findall('member'):
@@ -285,13 +314,6 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb_
             "member id": ";".join(member_ids),
             "application name": "External companies"
         }
-        write_record_to_sheet(record)
-        # Aktualizacja lokalnego cache – możemy zapamiętać rekord zarówno po details, jak i po name
-        if details_value:
-            server_details_to_id[normalize_key(details_value)] = record["id"]
-        if obj_name:
-            server_details_to_id[normalize_key(obj_name)] = record["id"]
-        return record["id"]
     else:
         rec_name = obj_name if obj_name else details_value
         record = {
@@ -301,13 +323,21 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb_
             "member id": "",
             "application name": "External companies"
         }
-        write_record_to_sheet(record)
-        if details_value:
-            server_details_to_id[normalize_key(details_value)] = record["id"]
-        if obj_name:
-            server_details_to_id[normalize_key(obj_name)] = record["id"]
-        return record["id"]
 
+    # Przed dodaniem rekordu sprawdzamy jeszcze raz, czy taki nie został już dodany
+    existing = get_existing_server_id(details_value, obj_name)
+    if existing is not None:
+        return existing
+
+    write_record_to_sheet(record)
+    if details_value:
+        server_details_to_id[normalize_key(details_value)] = record["id"]
+    if obj_name:
+        server_details_to_id[normalize_key(obj_name)] = record["id"]
+    return record["id"]
+
+# -------------------------------------------------------------------------------
+# Funkcje przetwarzające reguły
 def process_rule_networks(rule_elem, securetrack_base, username, password, secureapp_cmdb_url, secureapp_nat_url, field):
     ids = []
     for net_elem in rule_elem.findall(field):
@@ -316,11 +346,10 @@ def process_rule_networks(rule_elem, securetrack_base, username, password, secur
                 obj_id = id_elem.text.strip()
                 res = process_object(obj_id, securetrack_base, username, password, secureapp_cmdb_url, secureapp_nat_url)
                 if res is None:
-                    # Jeśli lokalne przetwarzanie nie da wyniku, odpytujemy API "na żywo"
                     net_obj = get_network_object_by_id(obj_id, securetrack_base, username, password)
                     details_value, from_class_name = resolve_network_object_address(net_obj)
                     name_val = net_obj.find('name').text.strip() if net_obj.find('name') is not None else details_value
-                    res = query_external_object(details_value, name_val, secureapp_cmdb_url, secureapp_nat_url, username, password)
+                    res = get_cached_external_id(details_value, name_val)
                 if res is not None:
                     ids.append(str(res))
     return ";".join(ids)
@@ -337,9 +366,8 @@ def process_rule_services(rule_elem, securetrack_base, username, password):
                     service_ids.append(str(res))
     return ";".join(service_ids)
 
-# ------------------------------------------------------------------------------
-# Funkcja do przetwarzania połączeń (connections)
-# ------------------------------------------------------------------------------
+# -------------------------------------------------------------------------------
+# Funkcje przetwarzające połączenia (connections)
 def write_connection_record(record):
     global current_row_connections, connections_sheet, connections_id_counter
     row_data = [
@@ -359,9 +387,9 @@ def write_connection_record(record):
 def process_connection(rule_elem, securetrack_base, username, password, secureapp_cmdb_url, secureapp_nat_url):
     global connections_id_counter
     name_elem = rule_elem.find('name')
-    conn_name = name_elem.text.strip() if name_elem is not None and name_elem.text else ""
+    conn_name = name_elem.text.strip() if (name_elem is not None and name_elem.text) else ""
     uid_elem = rule_elem.find('uid')
-    app_name = uid_elem.text.strip() if uid_elem is not None and uid_elem.text else ""
+    app_name = uid_elem.text.strip() if (uid_elem is not None and uid_elem.text) else ""
     src_ids = process_rule_networks(rule_elem, securetrack_base, username, password, secureapp_cmdb_url, secureapp_nat_url, "src_network")
     dst_ids = process_rule_networks(rule_elem, securetrack_base, username, password, secureapp_cmdb_url, secureapp_nat_url, "dst_network")
     svc_ids = process_rule_services(rule_elem, securetrack_base, username, password)
@@ -376,9 +404,8 @@ def process_connection(rule_elem, securetrack_base, username, password, secureap
     }
     write_connection_record(record)
 
-# ------------------------------------------------------------------------------
+# -------------------------------------------------------------------------------
 # Funkcja główna
-# ------------------------------------------------------------------------------
 def main():
     with open('config.json', 'r') as f:
         config = json.load(f)
@@ -399,7 +426,8 @@ def main():
     current_row_services = 257
     current_row_connections = 2
 
-    # Nie pobieramy i nie zapisujemy obiektów z API – przy każdej potrzebie odpytujemy API "na żywo"
+    # Ładujemy zewnętrzne obiekty z API do pamięci (cache)
+    load_external_servers(secureapp_cmdb_url, secureapp_nat_url, username, password)
 
     # Przetwarzanie reguł
     rules_url = f"{securetrack_base}/rules"
