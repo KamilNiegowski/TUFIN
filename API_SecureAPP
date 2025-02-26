@@ -30,9 +30,9 @@ connections_id_counter = 1
 servers_sheet = None
 services_sheet = None
 connections_sheet = None
-current_row = 2           # dla arkusza "servers"
-current_row_services = 257  # dla arkusza "services" – zaczynamy od wiersza 257
-current_row_connections = 2 # dla arkusza "connections" (nagłówki w wierszu 1)
+current_row = 2            # dla arkusza "servers"
+current_row_services = 257 # dla arkusza "services" – zaczynamy od wiersza 257
+current_row_connections = 2# dla arkusza "connections" (nagłówki w wierszu 1)
 
 # ===============================
 # FUNKCJE POMOCNICZE DLA OBIEKTÓW SIECIOWYCH (servers)
@@ -170,7 +170,7 @@ def process_service(service_id, securetrack_base, username, password):
         return None
     details_value, service_name, service_type = resolve_service_details(service_elem)
     if service_type == "group":
-        unique_key = service_name
+        unique_key = service_name  # dla grup używamy nazwy
         dup_id = find_duplicate_in_services_sheet(unique_key)
         if dup_id is not None:
             service_details_to_id[unique_key] = dup_id
@@ -226,14 +226,18 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
     name_elem = net_obj.find('name')
     obj_name = name_elem.text.strip() if name_elem is not None and name_elem.text else "unknown"
     unique_key = obj_name if details_value == "" or from_class_name or type_val == "group" else details_value
+
     if unique_key in server_details_to_id:
         return server_details_to_id[unique_key]
-    # Jeśli obiekt (adres) jest już znany w secureapp – zwracamy ID z odpowiedniego słownika i nie dodajemy do arkusza
+
+    # Sprawdzamy najpierw w zewnętrznych słownikach – jeżeli dany adres (details_value) występuje tam,
+    # zwracamy ID z tego słownika i nie dodajemy rekordu do arkusza.
     if details_value:
         if details_value in secureapp_cmdb:
             return secureapp_cmdb[details_value]
         if details_value in secureapp_nat:
             return secureapp_nat[details_value]
+
     if type_val == "group":
         member_ids = []
         for member in net_obj.findall('member'):
@@ -264,7 +268,7 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
             "member id": "",
             "application name": "External companies"
         }
-        # Jeśli adres występuje w secureapp – zwracamy ID z tych słowników (bez dodawania do arkusza)
+        # Jeśli adres występuje w secureapp – zwracamy ID z tych słowników
         if details_value:
             if details_value in secureapp_cmdb:
                 return secureapp_cmdb[details_value]
@@ -314,7 +318,7 @@ def process_connection(rule_elem, securetrack_base, username, password, secureap
     write_connection_record(record)
 
 # ===============================
-# FUNKCJE DLA OBIEKTÓW SIECIOWYCH W REGUŁACH – dodajemy sprawdzanie słowników secureapp
+# FUNKCJE DLA OBIEKTÓW SIECIOWYCH W REGUŁACH – sprawdzamy również słowniki secureapp
 def process_rule_networks(rule_elem, securetrack_base, username, password, secureapp_cmdb, secureapp_nat, field):
     ids = []
     for net_elem in rule_elem.findall(field):
