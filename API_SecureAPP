@@ -87,6 +87,8 @@ def resolve_network_object_address(net_obj_elem):
     return (result, obtained_from_class_name)
 
 def ip_exists_in_app(address, endpoint, username, password):
+    # Funkcja pomocnicza – może być używana przy debugowaniu, jednak w głównej logice
+    # teraz nie jest wykorzystywana do wyszukiwania w secureapp słownikach.
     if not address:
         return False
     query_url = f"{endpoint}?ip={address}"
@@ -100,14 +102,7 @@ def ip_exists_in_app(address, endpoint, username, password):
             if ip_elem.text and ip_elem.text.strip() == address:
                 return True
         return False
-    except requests.exceptions.HTTPError as e:
-        if e.response.status_code == 404:
-            return False
-        else:
-            print(f"Błąd HTTP przy sprawdzaniu {address} w {endpoint}: {e}")
-            return False
     except Exception as e:
-        print(f"Inny błąd przy sprawdzaniu {address} w {endpoint}: {e}")
         return False
 
 def write_record_to_sheet(record):
@@ -252,6 +247,12 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
     unique_key = obj_name if details_value == "" or from_class_name or type_val == "group" else details_value
     if unique_key in server_details_to_id:
         return server_details_to_id[unique_key]
+    # Jeśli obiekt nie został dodany lokalnie, sprawdzamy bezpośrednio w słownikach secureapp
+    if details_value:
+        if details_value in secureapp_cmdb:
+            return secureapp_cmdb[details_value]
+        if details_value in secureapp_nat:
+            return secureapp_nat[details_value]
     if type_val == "group":
         member_ids = []
         for member in net_obj.findall('member'):
@@ -282,18 +283,16 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
             "member id": "",
             "application name": "External companies"
         }
-        if details_value and (ip_exists_in_app(details_value, secureapp_cmdb, username, password) or
-                              ip_exists_in_app(details_value, secureapp_nat, username, password)):
+        # Jeśli adres występuje w secureapp – zwracamy ID z tych słowników
+        if details_value:
             if details_value in secureapp_cmdb:
                 return secureapp_cmdb[details_value]
             if details_value in secureapp_nat:
                 return secureapp_nat[details_value]
-            return None
-        else:
-            write_record_to_sheet(record)
-            server_id_by_obj[obj_id] = record["id"]
-            server_details_to_id[unique_key] = record["id"]
-            return record["id"]
+        write_record_to_sheet(record)
+        server_id_by_obj[obj_id] = record["id"]
+        server_details_to_id[unique_key] = record["id"]
+        return record["id"]
 
 # ===============================
 # FUNKCJE DLA POŁĄCZEŃ (connections)
@@ -334,7 +333,7 @@ def process_connection(rule_elem, securetrack_base, username, password, secureap
     write_connection_record(record)
 
 # ===============================
-# Modyfikacja funkcji dla sieci w regułach – tutaj dodajemy sprawdzenie słowników SecureApp
+# FUNKCJE DLA OBIEKTÓW SIECIOWYCH W REGUŁACH – dodajemy sprawdzanie słowników secureapp
 def process_rule_networks(rule_elem, securetrack_base, username, password, secureapp_cmdb, secureapp_nat, field):
     ids = []
     for net_elem in rule_elem.findall(field):
