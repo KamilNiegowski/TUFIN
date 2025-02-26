@@ -53,49 +53,37 @@ def get_external_id(key_norm, external_dict):
 def process_external_servers(secureapp_cmdb_url, secureapp_nat_url, username, password):
     global servers_sheet, current_row, server_details_to_id
 
-    # Pobieramy dane z API secureapp_cmdb (XML)
-    resp_cmdb = requests.get(secureapp_cmdb_url, auth=(username, password), verify=False)
-    resp_cmdb.raise_for_status()
-    root_cmdb = ET.fromstring(resp_cmdb.content)
-    network_objects_cmdb = root_cmdb.find("network_objects")
-    if network_objects_cmdb is not None:
-        for net_obj in network_objects_cmdb.findall("network_object"):
-            ext_id = net_obj.findtext("id", default="").strip()
-            key = net_obj.findtext("name", default="").strip()
-            ip = net_obj.findtext("ip", default="").strip()  # wykorzystujemy IP jako szczegóły
-            comment = net_obj.findtext("comment", default="").strip()
-            record = {
-                "name": key,
-                "details": ip,
-                "comment": comment,
-                "member id": "",
-                "application name": "secureapp_cmdb"
-            }
-            write_external_record_to_sheet(record, ext_id, "secureapp_cmdb")
-            norm_key = normalize_key(key)
-            server_details_to_id[norm_key] = ext_id
+    # Pomocnicza funkcja do przetwarzania pojedynczego źródła
+    def process_source(url, app_source):
+        resp = requests.get(url, auth=(username, password), verify=False)
+        resp.raise_for_status()
+        root = ET.fromstring(resp.content)
+        # Jeśli tag główny nie jest "network_objects", spróbuj znaleźć element o tej nazwie
+        if root.tag.lower() != "network_objects":
+            network_objects = root.find("network_objects")
+        else:
+            network_objects = root
+        if network_objects is not None:
+            for net_obj in network_objects.findall("network_object"):
+                ext_id = net_obj.findtext("id", default="").strip()
+                key = net_obj.findtext("name", default="").strip()
+                ip = net_obj.findtext("ip", default="").strip()  # wykorzystujemy IP jako szczegóły
+                comment = net_obj.findtext("comment", default="").strip()
+                record = {
+                    "name": key,
+                    "details": ip,
+                    "comment": comment,
+                    "member id": "",
+                    "application name": app_source
+                }
+                write_external_record_to_sheet(record, ext_id, app_source)
+                norm_key = normalize_key(key)
+                server_details_to_id[norm_key] = ext_id
 
-    # Pobieramy dane z API secureapp_nat (XML)
-    resp_nat = requests.get(secureapp_nat_url, auth=(username, password), verify=False)
-    resp_nat.raise_for_status()
-    root_nat = ET.fromstring(resp_nat.content)
-    network_objects_nat = root_nat.find("network_objects")
-    if network_objects_nat is not None:
-        for net_obj in network_objects_nat.findall("network_object"):
-            ext_id = net_obj.findtext("id", default="").strip()
-            key = net_obj.findtext("name", default="").strip()
-            ip = net_obj.findtext("ip", default="").strip()
-            comment = net_obj.findtext("comment", default="").strip()
-            record = {
-                "name": key,
-                "details": ip,
-                "comment": comment,
-                "member id": "",
-                "application name": "secureapp_nat"
-            }
-            write_external_record_to_sheet(record, ext_id, "secureapp_nat")
-            norm_key = normalize_key(key)
-            server_details_to_id[norm_key] = ext_id
+    # Najpierw przetwarzamy secureapp_cmdb
+    process_source(secureapp_cmdb_url, "secureapp_cmdb")
+    # Następnie secureapp_nat
+    process_source(secureapp_nat_url, "secureapp_nat")
 
 # ===============================
 # FUNKCJE POMOCNICZE DLA OBIEKTÓW SIECIOWYCH (servers)
@@ -120,7 +108,6 @@ def get_network_object_by_id(obj_id, securetrack_base, username, password):
 def resolve_network_object_address(net_obj_elem):
     obtained_from_class_name = False
     name_elem = net_obj_elem.find('name')
-    # Jeżeli nazwa to "any" lub "all", zwracamy domyślny zakres
     if name_elem is not None and name_elem.text and name_elem.text.strip().lower() in ("any", "all"):
         return ("10.0.0.0/8", False)
     type_elem = net_obj_elem.find('type')
@@ -184,7 +171,7 @@ def write_external_record_to_sheet(record, ext_id, ext_source):
     current_row += 1
 
 # ===============================
-# FUNKCJE DLA USŁUG (services) – działają analogicznie (bez modyfikacji dotyczących external)
+# FUNKCJE DLA USŁUG (services)
 def get_service_by_id(service_id, securetrack_base, username, password):
     url = f"{securetrack_base}/services/{service_id}"
     resp = requests.get(url, auth=(username, password), verify=False)
@@ -209,10 +196,7 @@ def resolve_service_details(service_elem):
         if min_elem is not None and min_elem.text and max_elem is not None and max_elem.text:
             min_port = min_elem.text.strip()
             max_port = max_elem.text.strip()
-            if min_port == max_port:
-                details = f"{protocol}:{min_port}"
-            else:
-                details = f"{protocol}:{min_port}-{max_port}"
+            details = f"{protocol}:{min_port}" if min_port == max_port else f"{protocol}:{min_port}-{max_port}"
         else:
             details = ""
         return (details, service_name, service_type)
@@ -310,20 +294,15 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb_
     name_elem = net_obj.find('name')
     obj_name = name_elem.text.strip() if name_elem is not None and name_elem.text else "unknown"
 
-    if type_val == "group":
-        unique_key = obj_name
-    else:
-        unique_key = details_value if details_value.strip() != "" else obj_name
-
+    unique_key = obj_name if type_val == "group" else (details_value if details_value.strip() != "" else obj_name)
     norm_key = normalize_key(unique_key)
     if norm_key in server_details_to_id:
         return server_details_to_id[norm_key]
 
-    # Sprawdzamy w zewnętrznych źródłach – skoro dane z API już dodane, powinny być dostępne w server_details_to_id
-    if norm_key:
-        found = server_details_to_id.get(norm_key)
-        if found is not None:
-            return found
+    # Jeśli nie znaleźliśmy, sprawdzamy jeszcze raz – dane z API powinny być już zapisane
+    found = server_details_to_id.get(norm_key)
+    if found is not None:
+        return found
 
     if type_val == "group":
         member_ids = []
@@ -398,8 +377,6 @@ def process_connection(rule_elem, securetrack_base, username, password, secureap
     }
     write_connection_record(record)
 
-# ===============================
-# FUNKCJE DLA OBIEKTÓW SIECIOWYCH W REGUŁACH – iterujemy przez WSZYSTKIE elementy <id> wewnątrz danego pola
 def process_rule_networks(rule_elem, securetrack_base, username, password, secureapp_cmdb_url, secureapp_nat_url, field):
     ids = []
     for net_elem in rule_elem.findall(field):
@@ -407,14 +384,10 @@ def process_rule_networks(rule_elem, securetrack_base, username, password, secur
             if id_elem is not None and id_elem.text:
                 obj_id = id_elem.text.strip()
                 res = process_object(obj_id, securetrack_base, username, password, secureapp_cmdb_url, secureapp_nat_url)
-                # Jeśli nie udało się uzyskać ID przez process_object, próbujemy ponownie wyszukać w zewnętrznych źródłach
                 if res is None:
                     net_obj = get_network_object_by_id(obj_id, securetrack_base, username, password)
                     details_value, from_class_name = resolve_network_object_address(net_obj)
-                    if details_value == "" or from_class_name:
-                        unique_key = net_obj.find('name').text.strip() if net_obj.find('name') is not None else ""
-                    else:
-                        unique_key = details_value
+                    unique_key = (net_obj.find('name').text.strip() if net_obj.find('name') is not None else details_value)
                     norm_key = normalize_key(unique_key)
                     res = server_details_to_id.get(norm_key)
                 if res is not None:
@@ -445,7 +418,6 @@ def main():
     securetrack_base = tufin_config['securetrack_test_s2-d-sv-prod-sms']
     username = tufin_config['username']
     password = tufin_config['password']
-    # Teraz secureapp_CMDB i secureapp_NAT są URL-ami do API
     secureapp_cmdb_url = tufin_config['secureapp_CMDB']
     secureapp_nat_url = tufin_config['secureapp_NAT']
 
@@ -458,9 +430,10 @@ def main():
     current_row_services = 257
     current_row_connections = 2
 
-    # Pobranie i zapisanie obiektów z API secureapp_cmdb oraz secureapp_nat do arkusza "servers"
+    # Najpierw pobieramy obiekty z API secureapp_cmdb oraz secureapp_nat
     process_external_servers(secureapp_cmdb_url, secureapp_nat_url, username, password)
 
+    # Następnie przetwarzamy reguły
     rules_url = f"{securetrack_base}/rules"
     rules_resp = requests.get(rules_url, auth=(username, password), verify=False)
     rules_resp.raise_for_status()
