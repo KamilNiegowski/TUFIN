@@ -4,6 +4,7 @@ import xml.etree.ElementTree as ET
 import urllib3
 import openpyxl
 import sys
+import xmltodict  # dodany import do przekształcania XML na dict
 
 # Wyłączenie ostrzeżeń o braku weryfikacji SSL
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -53,43 +54,47 @@ def get_external_id(key_norm, external_dict):
 def process_external_servers(secureapp_cmdb_url, secureapp_nat_url, username, password):
     global servers_sheet, current_row, server_details_to_id
 
-    # Pobieramy dane z API secureapp_cmdb
+    # Pobieramy dane z API secureapp_cmdb (zwrot w formacie XML)
     resp_cmdb = requests.get(secureapp_cmdb_url, auth=(username, password), verify=False)
     resp_cmdb.raise_for_status()
-    data_cmdb = resp_cmdb.json()
-    if "network_objects" in data_cmdb and "network_object" in data_cmdb["network_objects"]:
-        for obj in data_cmdb["network_objects"]["network_object"]:
-            key = obj.get("name", "")
-            ext_id = obj.get("id", "")
-            record = {
-                "name": key,
-                "details": obj.get("ip", ""),  # wykorzystujemy IP jako szczegóły, jeśli dostępne
-                "comment": obj.get("comment", ""),
-                "member id": "",
-                "application name": "secureapp_cmdb"
-            }
-            write_external_record_to_sheet(record, ext_id, "secureapp_cmdb")
-            norm_key = normalize_key(key)
-            server_details_to_id[norm_key] = ext_id
+    data_cmdb = xmltodict.parse(resp_cmdb.content)  # parsowanie XML na dict
+    objs_cmdb = data_cmdb.get("network_objects", {}).get("network_object", [])
+    if not isinstance(objs_cmdb, list):
+        objs_cmdb = [objs_cmdb]
+    for obj in objs_cmdb:
+        key = obj.get("name", "")
+        ext_id = obj.get("id", "")
+        record = {
+            "name": key,
+            "details": obj.get("ip", ""),  # wykorzystujemy IP jako szczegóły, jeśli dostępne
+            "comment": obj.get("comment", ""),
+            "member id": "",
+            "application name": "secureapp_cmdb"
+        }
+        write_external_record_to_sheet(record, ext_id, "secureapp_cmdb")
+        norm_key = normalize_key(key)
+        server_details_to_id[norm_key] = ext_id
 
-    # Pobieramy dane z API secureapp_nat
+    # Pobieramy dane z API secureapp_nat (również zwracane jako XML)
     resp_nat = requests.get(secureapp_nat_url, auth=(username, password), verify=False)
     resp_nat.raise_for_status()
-    data_nat = resp_nat.json()
-    if "network_objects" in data_nat and "network_object" in data_nat["network_objects"]:
-        for obj in data_nat["network_objects"]["network_object"]:
-            key = obj.get("name", "")
-            ext_id = obj.get("id", "")
-            record = {
-                "name": key,
-                "details": obj.get("ip", ""),
-                "comment": obj.get("comment", ""),
-                "member id": "",
-                "application name": "secureapp_nat"
-            }
-            write_external_record_to_sheet(record, ext_id, "secureapp_nat")
-            norm_key = normalize_key(key)
-            server_details_to_id[norm_key] = ext_id
+    data_nat = xmltodict.parse(resp_nat.content)
+    objs_nat = data_nat.get("network_objects", {}).get("network_object", [])
+    if not isinstance(objs_nat, list):
+        objs_nat = [objs_nat]
+    for obj in objs_nat:
+        key = obj.get("name", "")
+        ext_id = obj.get("id", "")
+        record = {
+            "name": key,
+            "details": obj.get("ip", ""),
+            "comment": obj.get("comment", ""),
+            "member id": "",
+            "application name": "secureapp_nat"
+        }
+        write_external_record_to_sheet(record, ext_id, "secureapp_nat")
+        norm_key = normalize_key(key)
+        server_details_to_id[norm_key] = ext_id
 
 # ===============================
 # FUNKCJE POMOCNICZE DLA OBIEKTÓW SIECIOWYCH (servers)
