@@ -29,7 +29,7 @@ connections_id_counter = 1
 servers_sheet = None
 services_sheet = None
 connections_sheet = None
-current_row = 2            # Arkusz "servers" – wiersze zaczynają się od 2
+current_row = 2            # Arkusz "servers" – wiersze od 2
 current_row_services = 257 # Arkusz "services" – nowe rekordy dodajemy od wiersza 257
 current_row_connections = 2# Arkusz "connections" – nagłówki w wierszu 1
 
@@ -245,7 +245,7 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
     if unique_key in server_details_to_id:
         return server_details_to_id[unique_key]
 
-    # Jeżeli obiekt nie jest grupą, nawet jeśli details jest puste, dodajemy go – ale najpierw sprawdzamy secureapp
+    # Jeśli obiekt nie jest grupą, nawet jeśli details jest puste, dodajemy go – ale najpierw sprawdzamy secureapp
     key_norm = unique_key.strip().lower()
     if key_norm:
         ext_id = get_external_id(key_norm, secureapp_cmdb)
@@ -331,30 +331,32 @@ def process_connection(rule_elem, securetrack_base, username, password, secureap
     write_connection_record(record)
 
 # ===============================
-# FUNKCJE DLA OBIEKTÓW SIECIOWYCH W REGUŁACH – sprawdzamy również secureapp słowniki
+# FUNKCJE DLA OBIEKTÓW SIECIOWYCH W REGUŁACH – iterujemy przez WSZYSTKIE elementy <id> wewnątrz każdego elementu (src/dst)
 def process_rule_networks(rule_elem, securetrack_base, username, password, secureapp_cmdb, secureapp_nat, field):
     ids = []
+    # Iterujemy przez wszystkie elementy o podanym polu (np. "src_network")
     for net_elem in rule_elem.findall(field):
-        id_elem = net_elem.find('id')
-        if id_elem is not None and id_elem.text:
-            obj_id = id_elem.text.strip()
-            res = process_object(obj_id, securetrack_base, username, password, secureapp_cmdb, secureapp_nat)
-            if res is None:
-                net_obj = get_network_object_by_id(obj_id, securetrack_base, username, password)
-                details_value, from_class_name = resolve_network_object_address(net_obj)
-                if details_value == "" or from_class_name:
-                    unique_key = net_obj.find('name').text.strip() if net_obj.find('name') is not None else ""
-                else:
-                    unique_key = details_value
-                key_norm = unique_key.strip().lower()
-                found = get_external_id(key_norm, secureapp_cmdb)
-                if found is None:
-                    found = get_external_id(key_norm, secureapp_nat)
-                if found is None and unique_key in server_details_to_id:
-                    found = server_details_to_id[unique_key]
-                res = found
-            if res is not None:
-                ids.append(str(res))
+        # Iterujemy przez wszystkie <id> wewnątrz danego elementu
+        for id_elem in net_elem.findall('id'):
+            if id_elem is not None and id_elem.text:
+                obj_id = id_elem.text.strip()
+                res = process_object(obj_id, securetrack_base, username, password, secureapp_cmdb, secureapp_nat)
+                if res is None:
+                    net_obj = get_network_object_by_id(obj_id, securetrack_base, username, password)
+                    details_value, from_class_name = resolve_network_object_address(net_obj)
+                    if details_value == "" or from_class_name:
+                        unique_key = net_obj.find('name').text.strip() if net_obj.find('name') is not None else ""
+                    else:
+                        unique_key = details_value
+                    key_norm = unique_key.strip().lower()
+                    found = get_external_id(key_norm, secureapp_cmdb)
+                    if found is None:
+                        found = get_external_id(key_norm, secureapp_nat)
+                    if found is None and unique_key in server_details_to_id:
+                        found = server_details_to_id[unique_key]
+                    res = found
+                if res is not None:
+                    ids.append(str(res))
     return ";".join(ids)
 
 def process_rule_services(rule_elem, securetrack_base, username, password):
