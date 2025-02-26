@@ -40,12 +40,16 @@ def normalize_key(key):
 
 # ===============================
 # POMOCNICZA FUNKCJA DO SPRAWDZANIA ZEWNĘTRZNYCH SŁOWNIKÓW
-def get_external_id(key_norm, external_dict):
-    if not isinstance(external_dict, dict):
+# Zakładamy, że zewnętrzne źródło ma strukturę:
+# { "network_objects": { "network_object": [ {...}, {...} ] } }
+def get_external_id(key_norm, external_source):
+    if not isinstance(external_source, dict):
         return None
-    for k, v in external_dict.items():
-        if normalize_key(k) == key_norm:
-            return v
+    network_objs = external_source.get("network_objects", {}).get("network_object", [])
+    for obj in network_objs:
+        obj_ip = obj.get("ip", "")
+        if normalize_key(obj_ip) == key_norm:
+            return str(obj.get("id"))
     return None
 
 # ===============================
@@ -71,7 +75,6 @@ def get_network_object_by_id(obj_id, securetrack_base, username, password):
 def resolve_network_object_address(net_obj_elem):
     obtained_from_class_name = False
     name_elem = net_obj_elem.find('name')
-    # Jeżeli nazwa to "any" lub "all", zwracamy domyślny zakres
     if name_elem is not None and name_elem.text and name_elem.text.strip().lower() in ("any", "all"):
         return ("10.0.0.0/8", False)
     type_elem = net_obj_elem.find('type')
@@ -117,7 +120,7 @@ def write_record_to_sheet(record):
     current_row += 1
     servers_added_id += 1
 
-# Funkcja do zapisu rekordu, gdy obiekt pochodzi z zewnętrznego słownika
+# Funkcja do zapisu rekordu z zewnętrznego źródła – wpisuje ID zewnętrzne oraz nazwę źródła w kolumnie application name
 def write_external_record_to_sheet(record, ext_id, ext_source):
     global current_row, servers_sheet
     record["id"] = ext_id
@@ -135,7 +138,7 @@ def write_external_record_to_sheet(record, ext_id, ext_source):
     current_row += 1
 
 # ===============================
-# FUNKCJE DLA USŁUG (services) – działają analogicznie (bez modyfikacji dotyczących external)
+# FUNKCJE DLA USŁUG (services) – działają analogicznie
 def get_service_by_id(service_id, securetrack_base, username, password):
     url = f"{securetrack_base}/services/{service_id}"
     resp = requests.get(url, auth=(username, password), verify=False)
@@ -373,7 +376,7 @@ def process_connection(rule_elem, securetrack_base, username, password, secureap
     write_connection_record(record)
 
 # ===============================
-# FUNKCJE DLA OBIEKTÓW SIECIOWYCH W REGUŁACH – iterujemy przez WSZYSTKIE elementy <id> wewnątrz danego pola
+# FUNKCJE DLA OBIEKTÓW SIECIOWYCH W REGUŁACH – iterujemy przez WSZYSTKIE elementy <id> w danym polu
 def process_rule_networks(rule_elem, securetrack_base, username, password, secureapp_cmdb, secureapp_nat, field):
     ids = []
     for net_elem in rule_elem.findall(field):
@@ -381,7 +384,6 @@ def process_rule_networks(rule_elem, securetrack_base, username, password, secur
             if id_elem is not None and id_elem.text:
                 obj_id = id_elem.text.strip()
                 res = process_object(obj_id, securetrack_base, username, password, secureapp_cmdb, secureapp_nat)
-                # Jeśli nie udało się uzyskać ID przez process_object, próbujemy ponownie wyszukać w secureapp
                 if res is None:
                     net_obj = get_network_object_by_id(obj_id, securetrack_base, username, password)
                     details_value, from_class_name = resolve_network_object_address(net_obj)
