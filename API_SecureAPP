@@ -180,7 +180,6 @@ def write_service_record(record):
     services_added_id += 1
 
 def find_duplicate_in_services_sheet(unique_key):
-    # Przeszukujemy tylko arkusz "services" (od wiersza 257)
     for row in services_sheet.iter_rows(min_row=257, values_only=True):
         if row[1] and row[1].strip().lower() == unique_key.strip().lower():
             return row[0]
@@ -195,7 +194,7 @@ def process_service(service_id, securetrack_base, username, password):
         return None
     details_value, service_name, service_type = resolve_service_details(service_elem)
     if service_type == "group":
-        unique_key = service_name  # dla grup używamy nazwy
+        unique_key = service_name
         dup_id = find_duplicate_in_services_sheet(unique_key)
         if dup_id is not None:
             service_details_to_id[unique_key] = dup_id
@@ -235,54 +234,6 @@ def process_service(service_id, securetrack_base, username, password):
         service_id_by_obj[service_id] = record["id"]
         service_details_to_id[unique_key] = record["id"]
         return record["id"]
-
-# ===============================
-# FUNKCJE DLA OBIEKTÓW SIECIOWYCH W REGUŁACH
-def process_rule_networks(rule_elem, securetrack_base, username, password, secureapp_cmdb, secureapp_nat, field):
-    """
-    Przetwarza wszystkie obiekty z danego pola reguły (np. "src_network" lub "dst_network")
-    i zwraca ciąg ID oddzielonych średnikiem.
-    Jeśli process_object() nie zwróci ID, podejmujemy próbę pobrania klucza (unique_key)
-    i wyszukiwania go w słownikach secureapp_cmdb lub secureapp_nat lub lokalnym słowniku.
-    """
-    ids = []
-    for net_elem in rule_elem.findall(field):
-        id_elem = net_elem.find('id')
-        if id_elem is not None and id_elem.text:
-            obj_id = id_elem.text.strip()
-            res = process_object(obj_id, securetrack_base, username, password, secureapp_cmdb, secureapp_nat)
-            if res is None:
-                net_obj = get_network_object_by_id(obj_id, securetrack_base, username, password)
-                details_value, from_class_name = resolve_network_object_address(net_obj)
-                if details_value == "" or from_class_name:
-                    unique_key = net_obj.find('name').text.strip() if net_obj.find('name') is not None else ""
-                else:
-                    unique_key = details_value
-                if unique_key in secureapp_cmdb:
-                    res = secureapp_cmdb[unique_key]
-                elif unique_key in secureapp_nat:
-                    res = secureapp_nat[unique_key]
-                elif unique_key in server_details_to_id:
-                    res = server_details_to_id[unique_key]
-            if res is not None:
-                ids.append(str(res))
-    return ";".join(ids)
-
-def process_rule_services(rule_elem, securetrack_base, username, password):
-    """
-    Przetwarza obiekty usługi z pola <dst_service> w regule
-    i zwraca ciąg ID (z arkusza services) oddzielonych średnikiem.
-    """
-    service_ids = []
-    dst_service_elem = rule_elem.find('dst_service')
-    if dst_service_elem is not None:
-        for id_elem in dst_service_elem.findall('id'):
-            if id_elem is not None and id_elem.text:
-                service_id = id_elem.text.strip()
-                res = process_service(service_id, securetrack_base, username, password)
-                if res is not None:
-                    service_ids.append(str(res))
-    return ";".join(service_ids)
 
 # ===============================
 # FUNKCJE DLA OBIEKTÓW SIECIOWYCH (servers) W REGUŁACH
@@ -381,6 +332,44 @@ def process_connection(rule_elem, securetrack_base, username, password, secureap
         "destination IDs": dst_ids
     }
     write_connection_record(record)
+
+# ===============================
+# Modyfikacja funkcji dla sieci w regułach – tutaj dodajemy sprawdzenie słowników SecureApp
+def process_rule_networks(rule_elem, securetrack_base, username, password, secureapp_cmdb, secureapp_nat, field):
+    ids = []
+    for net_elem in rule_elem.findall(field):
+        id_elem = net_elem.find('id')
+        if id_elem is not None and id_elem.text:
+            obj_id = id_elem.text.strip()
+            res = process_object(obj_id, securetrack_base, username, password, secureapp_cmdb, secureapp_nat)
+            if res is None:
+                net_obj = get_network_object_by_id(obj_id, securetrack_base, username, password)
+                details_value, from_class_name = resolve_network_object_address(net_obj)
+                if details_value == "" or from_class_name:
+                    unique_key = net_obj.find('name').text.strip() if net_obj.find('name') is not None else ""
+                else:
+                    unique_key = details_value
+                if unique_key in secureapp_cmdb:
+                    res = secureapp_cmdb[unique_key]
+                elif unique_key in secureapp_nat:
+                    res = secureapp_nat[unique_key]
+                elif unique_key in server_details_to_id:
+                    res = server_details_to_id[unique_key]
+            if res is not None:
+                ids.append(str(res))
+    return ";".join(ids)
+
+def process_rule_services(rule_elem, securetrack_base, username, password):
+    service_ids = []
+    dst_service_elem = rule_elem.find('dst_service')
+    if dst_service_elem is not None:
+        for id_elem in dst_service_elem.findall('id'):
+            if id_elem is not None and id_elem.text:
+                service_id = id_elem.text.strip()
+                res = process_service(service_id, securetrack_base, username, password)
+                if res is not None:
+                    service_ids.append(str(res))
+    return ";".join(service_ids)
 
 # ===============================
 # FUNKCJA GŁÓWNA
