@@ -44,13 +44,13 @@ def normalize_key(key):
     return key.strip().lower() if key else ""
 
 # ===============================
-# FUNKCJA BUDUJĄCA GLOBALNY EXT_DICT
+# FUNKCJA BUDUJĄCA GLOBALNY external_dict
 def build_external_dict(secureapp_cmdb, secureapp_nat):
     ext = {}
     if isinstance(secureapp_cmdb, dict):
         for k, v in secureapp_cmdb.items():
             norm = normalize_key(k)
-            # Przyjmujemy, że name i details są równe oryginalnemu kluczowi
+            # Zakładamy, że Name i Details są równe oryginalnemu kluczowi
             ext[norm] = (v, k, k, "secureapp_cmdb")
     if isinstance(secureapp_nat, dict):
         for k, v in secureapp_nat.items():
@@ -60,7 +60,7 @@ def build_external_dict(secureapp_cmdb, secureapp_nat):
     return ext
 
 # ===============================
-# FUNKCJA DO ZAPISU EXT_DICT DO ARKUSZA "external dictionary"
+# FUNKCJA DO ZAPISU external_dict DO ARKUSZA "external dictionary"
 def write_external_dict_sheet(ext_dict, wb):
     global current_row_ext
     if "external dictionary" in wb.sheetnames:
@@ -78,11 +78,11 @@ def write_external_dict_sheet(ext_dict, wb):
         current_row_ext += 1
 
 # ===============================
-# POMOCNICZA FUNKCJA DO SPRAWDZANIA ZEWNĘTRZNYCH SŁOWNIKÓW – z ext_dict
+# POMOCNICZA FUNKCJA DO SPRAWDZANIA ZEWNĘTRZNYCH SŁOWNIKÓW – z external_dict
 def get_external_from_dict(norm_key):
     global ext_dict
     if norm_key in ext_dict:
-        return ext_dict[norm_key][0]  # zwracamy tylko ID
+        return ext_dict[norm_key][0]
     return None
 
 # ===============================
@@ -172,7 +172,7 @@ def write_external_record_to_sheet(record, ext_id, ext_source):
     current_row += 1
 
 # ===============================
-# FUNKCJE DLA USŁUG (services) – pozostają bez zmian (dla uproszczenia)
+# FUNKCJE DLA USŁUG (services)
 def get_service_by_id(service_id, securetrack_base, username, password):
     url = f"{securetrack_base}/services/{service_id}"
     resp = requests.get(url, auth=(username, password), verify=False)
@@ -307,12 +307,12 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
     if norm_key in server_details_to_id:
         return server_details_to_id[norm_key]
 
-    # Sprawdzamy w external dict (zbudowanym na podstawie secureapp_cmdb i secureapp_nat)
-    ext_val = get_external_id(norm_key, ext_dict)
-    if ext_val is not None:
-        # Pobieramy też źródło – ext_dict przechowuje krotki (ID, name, details, source)
+    # Sprawdzamy w globalnym external dictionary
+    ext_id = get_external_from_dict(norm_key)
+    if ext_id is not None:
+        # Znaleziono obiekt w external_dict – zapisujemy rekord z informacją o źródle
         source = ext_dict[norm_key][3]
-        print(f"[INFO] External server found for key '{norm_key}' in {source}: {ext_val}")
+        print(f"[INFO] External server found for key '{norm_key}' in {source}: {ext_id}")
         record = {
             "name": obj_name,
             "details": details_value,
@@ -320,9 +320,9 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
             "member id": "",
             "application name": source
         }
-        write_external_record_to_sheet(record, ext_val, source)
-        server_details_to_id[norm_key] = ext_val
-        return ext_val
+        write_external_record_to_sheet(record, ext_id, source)
+        server_details_to_id[norm_key] = ext_id
+        return ext_id
 
     if type_val == "group":
         member_ids = []
@@ -455,7 +455,7 @@ def main():
     ext_dict = build_external_dict(secureapp_cmdb, secureapp_nat)
 
     wb = openpyxl.load_workbook("import_applications_template.xlsx")
-    # Tworzymy arkusz external dictionary z tymi samymi kolumnami co servers: ID, Name, Details, Application name
+    # Zapisujemy external dictionary do nowego arkusza
     if "external dictionary" in wb.sheetnames:
         external_dict_sheet = wb["external dictionary"]
     else:
