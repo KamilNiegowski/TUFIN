@@ -49,34 +49,47 @@ def get_external_id(key_norm, external_dict):
     return None
 
 # ===============================
-# Nowa funkcja do przetwarzania zewnętrznych obiektów z secureapp_cmdb i secureapp_nat
-def process_external_servers(secureapp_cmdb, secureapp_nat):
+# Funkcja pobierająca i przetwarzająca obiekty z API secureapp_cmdb i secureapp_nat
+def process_external_servers(secureapp_cmdb_url, secureapp_nat_url, username, password):
     global servers_sheet, current_row, server_details_to_id
-    # Przetwarzanie obiektów z secureapp_cmdb
-    for key, ext_id in secureapp_cmdb.items():
-        record = {
-            "name": key,
-            "details": "",
-            "comment": "",
-            "member id": "",
-            "application name": "secureapp_cmdb"
-        }
-        write_external_record_to_sheet(record, ext_id, "secureapp_cmdb")
-        norm_key = normalize_key(key)
-        server_details_to_id[norm_key] = ext_id
 
-    # Przetwarzanie obiektów z secureapp_nat
-    for key, ext_id in secureapp_nat.items():
-        record = {
-            "name": key,
-            "details": "",
-            "comment": "",
-            "member id": "",
-            "application name": "secureapp_nat"
-        }
-        write_external_record_to_sheet(record, ext_id, "secureapp_nat")
-        norm_key = normalize_key(key)
-        server_details_to_id[norm_key] = ext_id
+    # Pobieramy dane z API secureapp_cmdb
+    resp_cmdb = requests.get(secureapp_cmdb_url, auth=(username, password), verify=False)
+    resp_cmdb.raise_for_status()
+    data_cmdb = resp_cmdb.json()
+    if "network_objects" in data_cmdb and "network_object" in data_cmdb["network_objects"]:
+        for obj in data_cmdb["network_objects"]["network_object"]:
+            key = obj.get("name", "")
+            ext_id = obj.get("id", "")
+            record = {
+                "name": key,
+                "details": obj.get("ip", ""),  # wykorzystujemy IP jako szczegóły, jeśli dostępne
+                "comment": obj.get("comment", ""),
+                "member id": "",
+                "application name": "secureapp_cmdb"
+            }
+            write_external_record_to_sheet(record, ext_id, "secureapp_cmdb")
+            norm_key = normalize_key(key)
+            server_details_to_id[norm_key] = ext_id
+
+    # Pobieramy dane z API secureapp_nat
+    resp_nat = requests.get(secureapp_nat_url, auth=(username, password), verify=False)
+    resp_nat.raise_for_status()
+    data_nat = resp_nat.json()
+    if "network_objects" in data_nat and "network_object" in data_nat["network_objects"]:
+        for obj in data_nat["network_objects"]["network_object"]:
+            key = obj.get("name", "")
+            ext_id = obj.get("id", "")
+            record = {
+                "name": key,
+                "details": obj.get("ip", ""),
+                "comment": obj.get("comment", ""),
+                "member id": "",
+                "application name": "secureapp_nat"
+            }
+            write_external_record_to_sheet(record, ext_id, "secureapp_nat")
+            norm_key = normalize_key(key)
+            server_details_to_id[norm_key] = ext_id
 
 # ===============================
 # FUNKCJE POMOCNICZE DLA OBIEKTÓW SIECIOWYCH (servers)
@@ -147,7 +160,7 @@ def write_record_to_sheet(record):
     current_row += 1
     servers_added_id += 1
 
-# Funkcja do zapisu rekordu, gdy obiekt pochodzi z zewnętrznego słownika
+# Funkcja do zapisu rekordu, gdy obiekt pochodzi z zewnętrznego API
 def write_external_record_to_sheet(record, ext_id, ext_source):
     global current_row, servers_sheet
     record["id"] = ext_id
@@ -234,7 +247,7 @@ def process_service(service_id, securetrack_base, username, password):
     dup_by_name = find_duplicate_in_services_sheet(service_name)
     dup_by_details = None
     if details_value.strip():
-        dup_by_details = find_duplicateIn_services_sheet(details_value)
+        dup_by_details = find_duplicate_in_services_sheet(details_value)
     if dup_by_name is not None:
         return dup_by_name
     if dup_by_details is not None:
@@ -278,7 +291,7 @@ def process_service(service_id, securetrack_base, username, password):
 
 # ===============================
 # FUNKCJE DLA OBIEKTÓW SIECIOWYCH (servers) W REGUŁACH
-def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb, secureapp_nat):
+def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb_url, secureapp_nat_url):
     global servers_added_id, server_id_by_obj, server_details_to_id
     net_obj = get_network_object_by_id(obj_id, securetrack_base, username, password)
     if net_obj is None:
@@ -300,34 +313,11 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
     if norm_key in server_details_to_id:
         return server_details_to_id[norm_key]
 
-    # Sprawdzamy w zewnętrznych słownikach secureapp
+    # Sprawdzamy w zewnętrznych źródłach – skoro dane z API już dodane, powinny być dostępne w server_details_to_id
     if norm_key:
-        ext_id = get_external_id(norm_key, secureapp_cmdb)
-        if ext_id is not None:
-            print(f"[INFO] External server found for key '{norm_key}' in secureapp_cmdb: {ext_id}")
-            record = {
-                "name": obj_name,
-                "details": details_value,
-                "comment": "",
-                "member id": "",
-                "application name": "secureapp_cmdb"
-            }
-            write_external_record_to_sheet(record, ext_id, "secureapp_cmdb")
-            server_details_to_id[norm_key] = ext_id
-            return ext_id
-        ext_id = get_external_id(norm_key, secureapp_nat)
-        if ext_id is not None:
-            print(f"[INFO] External server found for key '{norm_key}' in secureapp_nat: {ext_id}")
-            record = {
-                "name": obj_name,
-                "details": details_value,
-                "comment": "",
-                "member id": "",
-                "application name": "secureapp_nat"
-            }
-            write_external_record_to_sheet(record, ext_id, "secureapp_nat")
-            server_details_to_id[norm_key] = ext_id
-            return ext_id
+        found = server_details_to_id.get(norm_key)
+        if found is not None:
+            return found
 
     if type_val == "group":
         member_ids = []
@@ -336,7 +326,7 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb,
             if member_id_elem is None or not member_id_elem.text:
                 continue
             member_obj_id = member_id_elem.text.strip()
-            member_assigned_id = process_object(member_obj_id, securetrack_base, username, password, secureapp_cmdb, secureapp_nat)
+            member_assigned_id = process_object(member_obj_id, securetrack_base, username, password, secureapp_cmdb_url, secureapp_nat_url)
             if member_assigned_id is not None:
                 member_ids.append(str(member_assigned_id))
         record = {
@@ -382,14 +372,14 @@ def write_connection_record(record):
     current_row_connections += 1
     connections_id_counter += 1
 
-def process_connection(rule_elem, securetrack_base, username, password, secureapp_cmdb, secureapp_nat):
+def process_connection(rule_elem, securetrack_base, username, password, secureapp_cmdb_url, secureapp_nat_url):
     global connections_id_counter
     name_elem = rule_elem.find('name')
     conn_name = name_elem.text.strip() if name_elem is not None and name_elem.text else ""
     uid_elem = rule_elem.find('uid')
     app_name = uid_elem.text.strip() if uid_elem is not None and uid_elem.text else ""
-    src_ids = process_rule_networks(rule_elem, securetrack_base, username, password, secureapp_cmdb, secureapp_nat, "src_network")
-    dst_ids = process_rule_networks(rule_elem, securetrack_base, username, password, secureapp_cmdb, secureapp_nat, "dst_network")
+    src_ids = process_rule_networks(rule_elem, securetrack_base, username, password, secureapp_cmdb_url, secureapp_nat_url, "src_network")
+    dst_ids = process_rule_networks(rule_elem, securetrack_base, username, password, secureapp_cmdb_url, secureapp_nat_url, "dst_network")
     svc_ids = process_rule_services(rule_elem, securetrack_base, username, password)
     record = {
         "id": connections_id_counter,
@@ -404,14 +394,14 @@ def process_connection(rule_elem, securetrack_base, username, password, secureap
 
 # ===============================
 # FUNKCJE DLA OBIEKTÓW SIECIOWYCH W REGUŁACH – iterujemy przez WSZYSTKIE elementy <id> wewnątrz danego pola
-def process_rule_networks(rule_elem, securetrack_base, username, password, secureapp_cmdb, secureapp_nat, field):
+def process_rule_networks(rule_elem, securetrack_base, username, password, secureapp_cmdb_url, secureapp_nat_url, field):
     ids = []
     for net_elem in rule_elem.findall(field):
         for id_elem in net_elem.findall('id'):
             if id_elem is not None and id_elem.text:
                 obj_id = id_elem.text.strip()
-                res = process_object(obj_id, securetrack_base, username, password, secureapp_cmdb, secureapp_nat)
-                # Jeśli nie udało się uzyskać ID przez process_object, próbujemy ponownie wyszukać w secureapp
+                res = process_object(obj_id, securetrack_base, username, password, secureapp_cmdb_url, secureapp_nat_url)
+                # Jeśli nie udało się uzyskać ID przez process_object, próbujemy ponownie wyszukać w zewnętrznych źródłach
                 if res is None:
                     net_obj = get_network_object_by_id(obj_id, securetrack_base, username, password)
                     details_value, from_class_name = resolve_network_object_address(net_obj)
@@ -420,12 +410,7 @@ def process_rule_networks(rule_elem, securetrack_base, username, password, secur
                     else:
                         unique_key = details_value
                     norm_key = normalize_key(unique_key)
-                    found = get_external_id(norm_key, secureapp_cmdb)
-                    if found is None:
-                        found = get_external_id(norm_key, secureapp_nat)
-                    if found is None and norm_key in server_details_to_id:
-                        found = server_details_to_id[norm_key]
-                    res = found
+                    res = server_details_to_id.get(norm_key)
                 if res is not None:
                     ids.append(str(res))
     return ";".join(ids)
@@ -454,8 +439,9 @@ def main():
     securetrack_base = tufin_config['securetrack_test_s2-d-sv-prod-sms']
     username = tufin_config['username']
     password = tufin_config['password']
-    secureapp_cmdb = tufin_config['secureapp_CMDB']
-    secureapp_nat = tufin_config['secureapp_NAT']
+    # Teraz secureapp_CMDB i secureapp_NAT są URL-ami do API
+    secureapp_cmdb_url = tufin_config['secureapp_CMDB']
+    secureapp_nat_url = tufin_config['secureapp_NAT']
 
     wb = openpyxl.load_workbook("import_applications_template.xlsx")
     servers_sheet = wb["servers"]
@@ -466,8 +452,8 @@ def main():
     current_row_services = 257
     current_row_connections = 2
 
-    # Dodanie obiektów z secureapp_cmdb i secureapp_nat do arkusza servers na początku
-    process_external_servers(secureapp_cmdb, secureapp_nat)
+    # Pobranie i zapisanie obiektów z API secureapp_cmdb oraz secureapp_nat do arkusza "servers"
+    process_external_servers(secureapp_cmdb_url, secureapp_nat_url, username, password)
 
     rules_url = f"{securetrack_base}/rules"
     rules_resp = requests.get(rules_url, auth=(username, password), verify=False)
@@ -479,10 +465,10 @@ def main():
     for rule in rules_root.findall('rule'):
         processed += 1
         print(f"Przetworzono {processed} z {total_rules} reguł")
-        process_rule_networks(rule, securetrack_base, username, password, secureapp_cmdb, secureapp_nat, "src_network")
-        process_rule_networks(rule, securetrack_base, username, password, secureapp_cmdb, secureapp_nat, "dst_network")
+        process_rule_networks(rule, securetrack_base, username, password, secureapp_cmdb_url, secureapp_nat_url, "src_network")
+        process_rule_networks(rule, securetrack_base, username, password, secureapp_cmdb_url, secureapp_nat_url, "dst_network")
         process_rule_services(rule, securetrack_base, username, password)
-        process_connection(rule, securetrack_base, username, password, secureapp_cmdb, secureapp_nat)
+        process_connection(rule, securetrack_base, username, password, secureapp_cmdb_url, secureapp_nat_url)
         if processed % 100 == 0:
             wb.save("import_applications_template_modified.xlsx")
             print(f"Zapisano dane po przetworzeniu {processed} reguł.")
