@@ -1,536 +1,150 @@
 import json
 import requests
 import xml.etree.ElementTree as ET
-import urllib3
 import openpyxl
-import sys
+import urllib3
 
-# Wyłączenie ostrzeżeń o braku weryfikacji SSL
+# Wyłączenie ostrzeżeń o SSL
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-# ===============================
-# GLOBALNE ZMIENNE DLA OBIEKTÓW SIECIOWYCH (servers)
-servers_added_id = 1  # Numeracja lokalna zaczyna się od 1
-server_id_by_obj = {}
-server_details_to_id = {}
+# === Pobieranie konfiguracji ===
+with open('config.json', 'r') as f:
+    config = json.load(f)
 
-# ===============================
-# GLOBALNE ZMIENNE DLA USŁUG (services) – pozostają bez zmian
-services_added_id = 16430
-service_id_by_obj = {}
-service_details_to_id = {}
+tufin_config = config['tufin']
+securetrack_base = tufin_config['securetrack_test_s2-d-sv-prod-sms']
+username = tufin_config['username']
+password = tufin_config['password']
+secureapp_cmdb_url = tufin_config['secureapp_CMDB']
+secureapp_nat_url = tufin_config['secureapp_NAT']
 
-# ===============================
-# GLOBALNE ZMIENNE DLA POŁĄCZEŃ (connections)
-connections_id_counter = 1
+# === Pobieranie danych z SecureApp CMDB i NAT ===
+def fetch_network_objects(api_url):
+    response = requests.get(api_url, auth=(username, password), verify=False)
+    response.raise_for_status()
+    return ET.fromstring(response.content)
 
-# ===============================
-# Globalne zmienne dotyczące arkuszy Excel
-servers_sheet = None
-services_sheet = None
-connections_sheet = None
-external_dict_sheet = None
-current_row = 2            # Arkusz "servers" – wiersze zaczynają się od 2
-current_row_services = 257 # Arkusz "services" – nowe rekordy od 257
-current_row_connections = 2# Arkusz "connections" – nagłówki w wierszu 1
-current_row_ext = 2        # Arkusz "external dictionary" – wiersze od 2
+def parse_network_objects(xml_root):
+    ext_dict = {}
+    for obj in xml_root.findall(".//network_object"):
+        obj_id = obj.find("id").text.strip()
+        obj_ip = obj.find("ip").text.strip() if obj.find("ip") is not None else None
+        obj_name = obj.find("name").text.strip() if obj.find("name") is not None else obj_id
 
-# Globalny słownik zewnętrzny
-ext_dict = {}
+        if obj_ip:
+            ext_dict[obj_ip] = obj_id
+    return ext_dict
 
-# ===============================
-# FUNKCJA NORMALIZUJĄCA KLUCZ
-def normalize_key(key):
-    return key.strip().lower() if key else ""
+# Pobranie i przetworzenie danych z SecureApp CMDB i NAT
+cmdb_xml = fetch_network_objects(secureapp_cmdb_url)
+nat_xml = fetch_network_objects(secureapp_nat_url)
 
-# ===============================
-# FUNKCJA BUDUJĄCA GLOBALNY external_dict
-def build_external_dict(secureapp_cmdb, secureapp_nat):
-    ext = {}
-    # Jeśli secureapp_cmdb nie jest dict, spróbujmy go sparsować tylko jeśli wygląda jak JSON
-    if not isinstance(secureapp_cmdb, dict):
-        if secureapp_cmdb.strip()[0] in ('{','['):
-            try:
-                secureapp_cmdb = json.loads(secureapp_cmdb)
-            except Exception as e:
-                print(f"[ERROR] secureapp_CMDB nie jest poprawnym JSON: {e}")
-                secureapp_cmdb = {}
+external_dict = parse_network_objects(cmdb_xml)
+external_dict.update(parse_network_objects(nat_xml))
+
+# === Wczytanie pliku Excel ===
+wb = openpyxl.load_workbook("import_applications_template_modified.xlsx")
+
+# Tworzenie/odświeżenie arkusza external_dict
+if "external_dict" in wb.sheetnames:
+    del wb["external_dict"]
+ws_ext = wb.create_sheet("external_dict")
+ws_ext.append(["IP", "ID"])
+for ip, eid in external_dict.items():
+    ws_ext.append([ip, eid])
+
+# === Przygotowanie arkuszy ===
+ws_rules = wb["Rules"]
+ws_servers = wb["servers"] if "servers" in wb.sheetnames else wb.create_sheet("servers")
+ws_connections = wb["connections"] if "connections" in wb.sheetnames else wb.create_sheet("connections")
+
+# Nagłówki arkusza connections, jeśli brak
+if ws_connections.max_row == 1:
+    ws_connections.append(["ID", "Name", "Comment", "Application name", "sourceIDs", "service IDs", "destination IDs"])
+
+# Pobranie nagłówków arkusza Rules
+header = [str(cell).strip().lower() if cell else "" for cell in next(ws_rules.iter_rows(min_row=1, max_row=1, values_only=True))]
+src_col_index = header.index("source")
+dest_col_index = header.index("destination")
+uid_col_index = header.index("uid")
+service_col_index = header.index("service")
+
+# Zbieranie istniejących serwerów
+local_entries = {row[2].strip(): row[0].strip() for row in ws_servers.iter_rows(min_row=2, values_only=True) if row[2]}
+
+# Generowanie nowych ID lokalnych
+used_ids = set(local_entries.values()) | set(external_dict.values())
+def generate_local_id():
+    num = 1
+    while str(num) in used_ids:
+        num += 1
+    used_ids.add(str(num))
+    return str(num)
+
+# === Przetwarzanie pierwszych 10 reguł ===
+rule_count = 0
+for row in ws_rules.iter_rows(min_row=2, values_only=True):
+    if rule_count >= 10:
+        break
+    if not row:
+        continue
+
+    # Pobranie pól z reguły
+    src_ips = str(row[src_col_index]).split("|")
+    dest_ips = str(row[dest_col_index]).split("|")
+    uid = str(row[uid_col_index]).strip()
+    services = str(row[service_col_index]).split("|")
+
+    # Pobranie ID dla source
+    src_ids = []
+    for src_ip in src_ips:
+        src_ip = src_ip.strip()
+        if src_ip in external_dict:
+            src_ids.append(external_dict[src_ip])
+        elif src_ip in local_entries:
+            src_ids.append(local_entries[src_ip])
         else:
-            print("[WARNING] secureapp_CMDB nie zaczyna się od '{' ani '['. Pomijam.")
-            secureapp_cmdb = {}
-    if not isinstance(secureapp_nat, dict):
-        if secureapp_nat.strip()[0] in ('{','['):
-            try:
-                secureapp_nat = json.loads(secureapp_nat)
-            except Exception as e:
-                print(f"[ERROR] secureapp_NAT nie jest poprawnym JSON: {e}")
-                secureapp_nat = {}
+            new_id = generate_local_id()
+            ws_servers.append([new_id, src_ip, src_ip])
+            local_entries[src_ip] = new_id
+            src_ids.append(new_id)
+
+    # Pobranie ID dla destination
+    dest_ids = []
+    for dest_ip in dest_ips:
+        dest_ip = dest_ip.strip()
+        if dest_ip in external_dict:
+            dest_ids.append(external_dict[dest_ip])
+        elif dest_ip in local_entries:
+            dest_ids.append(local_entries[dest_ip])
         else:
-            print("[WARNING] secureapp_NAT nie zaczyna się od '{' ani '['. Pomijam.")
-            secureapp_nat = {}
+            new_id = generate_local_id()
+            ws_servers.append([new_id, dest_ip, dest_ip])
+            local_entries[dest_ip] = new_id
+            dest_ids.append(new_id)
 
-    if isinstance(secureapp_cmdb, dict):
-        # Zakładamy, że struktura: {"network_objects": {"network_object": [list_of_objects]}}
-        for obj in secureapp_cmdb.get("network_objects", {}).get("network_object", []):
-            key = obj.get("ip", "") or obj.get("name", "")
-            norm = normalize_key(key)
-            ext[norm] = (obj.get("id"), obj.get("name", ""), key, "secureapp_cmdb")
-    if isinstance(secureapp_nat, dict):
-        for obj in secureapp_nat.get("network_objects", {}).get("network_object", []):
-            key = obj.get("ip", "") or obj.get("name", "")
-            norm = normalize_key(key)
-            if norm not in ext:
-                ext[norm] = (obj.get("id"), obj.get("name", ""), key, "secureapp_nat")
-    return ext
-
-# ===============================
-# FUNKCJA DO ZAPISU external_dict DO ARKUSZA "external dictionary"
-def write_external_dict_sheet(ext_dict, wb):
-    global current_row_ext
-    if "external dictionary" in wb.sheetnames:
-        sheet = wb["external dictionary"]
-    else:
-        sheet = wb.create_sheet("external dictionary")
-        headers = ["ID", "Name", "Details", "Application name"]
-        for col, header in enumerate(headers, start=1):
-            sheet.cell(row=1, column=col, value=header)
-    for key, (ext_id, name, details, source) in ext_dict.items():
-        sheet.cell(row=current_row_ext, column=1, value=ext_id)
-        sheet.cell(row=current_row_ext, column=2, value=name)
-        sheet.cell(row=current_row_ext, column=3, value=details)
-        sheet.cell(row=current_row_ext, column=4, value=source)
-        current_row_ext += 1
-    print(f"[DEBUG] External dictionary zapisany z {len(ext_dict)} wpisami.")
-
-# ===============================
-# POMOCNICZA FUNKCJA DO SPRAWDZANIA ZEWNĘTRZNYCH SŁOWNIKÓW – z external_dict
-def get_external_from_dict(norm_key):
-    global ext_dict
-    if norm_key in ext_dict:
-        return ext_dict[norm_key][0]
-    return None
-
-# ===============================
-# FUNKCJE DLA OBIEKTÓW SIECIOWYCH (servers)
-def netmask_to_prefix(netmask):
-    parts = netmask.split('.')
-    if len(parts) != 4:
-        return None
-    binary_str = ''.join(format(int(part), '08b') for part in parts)
-    prefix_length = binary_str.count('1')
-    return str(prefix_length)
-
-def get_network_object_by_id(obj_id, securetrack_base, username, password):
-    url = f"{securetrack_base}/network_objects/{obj_id}"
-    resp = requests.get(url, auth=(username, password), verify=False)
-    resp.raise_for_status()
-    xml_root = ET.fromstring(resp.content)
-    net_obj = xml_root.find('network_object')
-    if net_obj is None:
-        net_obj = xml_root.find('.//network_object')
-    return net_obj
-
-def resolve_network_object_address(net_obj_elem):
-    obtained_from_class_name = False
-    name_elem = net_obj_elem.find('name')
-    if name_elem is not None and name_elem.text and name_elem.text.strip().lower() in ("any", "all"):
-        return ("10.0.0.0/8", False)
-    type_elem = net_obj_elem.find('type')
-    type_val = type_elem.text.strip().lower() if type_elem is not None and type_elem.text else None
-    result = ""
-    if type_val == "host":
-        ip_elem = net_obj_elem.find('ip')
-        if ip_elem is not None and ip_elem.text:
-            result = ip_elem.text.strip()
-    elif type_val == "subnet":
-        ip_elem = net_obj_elem.find('ip')
-        netmask_elem = net_obj_elem.find('netmask')
-        if ip_elem is not None and ip_elem.text and netmask_elem is not None and netmask_elem.text:
-            subnet_ip = ip_elem.text.strip()
-            netmask = netmask_elem.text.strip()
-            prefix = netmask_to_prefix(netmask)
-            result = f"{subnet_ip}/{prefix}" if prefix is not None else subnet_ip
-    elif type_val == "range":
-        first_ip_elem = net_obj_elem.find('first_ip')
-        last_ip_elem = net_obj_elem.find('last_ip')
-        if first_ip_elem is not None and first_ip_elem.text and last_ip_elem is not None and last_ip_elem.text:
-            result = f"{first_ip_elem.text.strip()}-{last_ip_elem.text.strip()}"
-    if result == "":
-        class_name_elem = net_obj_elem.find('class_name')
-        if class_name_elem is not None and class_name_elem.text and class_name_elem.text.strip().lower() == "identity_role":
-            result = class_name_elem.text.strip()
-            obtained_from_class_name = True
-    return (result, obtained_from_class_name)
-
-def write_record_to_sheet(record):
-    global current_row, servers_sheet, servers_added_id
-    record["id"] = servers_added_id
-    row_data = [
-        record.get("id"),
-        record.get("name"),
-        record.get("details"),
-        record.get("comment"),
-        record.get("member id"),
-        record.get("application name")
-    ]
-    for col_index, value in enumerate(row_data, start=1):
-        servers_sheet.cell(row=current_row, column=col_index, value=value)
-    print(f"[DEBUG] Dodano lokalny obiekt do servers: {record}")
-    current_row += 1
-    servers_added_id += 1
-
-def write_external_record_to_sheet(record, ext_id, ext_source):
-    global current_row, servers_sheet
-    record["id"] = ext_id
-    record["application name"] = ext_source
-    row_data = [
-        record.get("id"),
-        record.get("name"),
-        record.get("details"),
-        record.get("comment"),
-        record.get("member id"),
-        record.get("application name")
-    ]
-    for col_index, value in enumerate(row_data, start=1):
-        servers_sheet.cell(row=current_row, column=col_index, value=value)
-    print(f"[DEBUG] Zapisano obiekt z external dict do servers: {record}")
-    current_row += 1
-
-# ===============================
-# FUNKCJE DLA USŁUG (services) – pozostają bez zmian
-def get_service_by_id(service_id, securetrack_base, username, password):
-    url = f"{securetrack_base}/services/{service_id}"
-    resp = requests.get(url, auth=(username, password), verify=False)
-    resp.raise_for_status()
-    xml_root = ET.fromstring(resp.content)
-    service_elem = xml_root.find('service')
-    if service_elem is None:
-        service_elem = xml_root.find('.//service')
-    return service_elem
-
-def resolve_service_details(service_elem):
-    type_elem = service_elem.find('type')
-    if type_elem is None or not type_elem.text:
-        return ("", "unknown", None)
-    service_type = type_elem.text.strip().lower()
-    name_elem = service_elem.find('name')
-    service_name = name_elem.text.strip() if name_elem is not None and name_elem.text else "unknown"
-    if service_type in ("udp_service", "tcp_service"):
-        protocol = "udp" if service_type == "udp_service" else "tcp"
-        min_elem = service_elem.find('min')
-        max_elem = service_elem.find('max')
-        if min_elem is not None and min_elem.text and max_elem is not None and max_elem.text:
-            min_port = min_elem.text.strip()
-            max_port = max_elem.text.strip()
-            if min_port == max_port:
-                details = f"{protocol}:{min_port}"
-            else:
-                details = f"{protocol}:{min_port}-{max_port}"
-        else:
-            details = ""
-        return (details, service_name, service_type)
-    elif service_type == "group":
-        return ("group", service_name, service_type)
-    else:
-        return ("", service_name, service_type)
-
-def write_service_record(record):
-    global current_row_services, services_sheet, services_added_id
-    record["id"] = services_added_id
-    row_data = [
-        record.get("id"),
-        record.get("name"),
-        record.get("details"),
-        record.get("comment"),
-        record.get("member id")
-    ]
-    for col_index, value in enumerate(row_data, start=1):
-        services_sheet.cell(row=current_row_services, column=col_index, value=value)
-    print(f"[DEBUG] Dodano lokalną usługę do services: {record}")
-    current_row_services += 1
-    services_added_id += 1
-
-def find_duplicate_in_services_sheet(unique_key):
-    for row in services_sheet.iter_rows(min_row=2, values_only=True):
-        if row[1] and row[1].strip().lower() == unique_key.strip().lower():
-            return row[0]
-        if row[2] and row[2].strip().lower() == unique_key.strip().lower():
-            return row[0]
-    return None
-
-def process_service(service_id, securetrack_base, username, password):
-    global services_added_id, service_id_by_obj, service_details_to_id
-    service_elem = get_service_by_id(service_id, securetrack_base, username, password)
-    if service_elem is None:
-        return None
-    details_value, service_name, service_type = resolve_service_details(service_elem)
-    dup_by_name = find_duplicate_in_services_sheet(service_name)
-    dup_by_details = None
-    if details_value.strip():
-        dup_by_details = find_duplicate_in_services_sheet(details_value)
-    if dup_by_name is not None:
-        return dup_by_name
-    if dup_by_details is not None:
-        return dup_by_details
-
-    if service_type == "group":
-        unique_key = service_name
-        member_ids = []
-        for member in service_elem.findall('member'):
-            member_id_elem = member.find('id')
-            if member_id_elem is None or not member_id_elem.text:
-                continue
-            member_service_id = member_id_elem.text.strip()
-            member_assigned_id = process_service(member_service_id, securetrack_base, username, password)
-            if member_assigned_id is not None:
-                member_ids.append(str(member_assigned_id))
-        record = {
-            "name": service_name,
-            "details": "group",
-            "comment": "",
-            "member id": ";".join(member_ids)
-        }
-        write_service_record(record)
-        service_id_by_obj[service_id] = record["id"]
-        service_details_to_id[normalize_key(service_name)] = record["id"]
-        return record["id"]
-    else:
-        unique_key = service_name if details_value != "" else service_name
-        record = {
-            "name": service_name,
-            "details": details_value,
-            "comment": "",
-            "member id": ""
-        }
-        write_service_record(record)
-        service_id_by_obj[service_id] = record["id"]
-        service_details_to_id[normalize_key(service_name)] = record["id"]
-        if details_value.strip():
-            service_details_to_id[normalize_key(details_value)] = record["id"]
-        return record["id"]
-
-# ===============================
-# FUNKCJE DLA OBIEKTÓW SIECIOWYCH (servers) W REGUŁACH
-def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb, secureapp_nat):
-    global servers_added_id, server_id_by_obj, server_details_to_id
-    net_obj = get_network_object_by_id(obj_id, securetrack_base, username, password)
-    if net_obj is None:
-        return None
-    details_value, from_class_name = resolve_network_object_address(net_obj)
-    if details_value is None:
-        details_value = ""
-    type_elem = net_obj.find('type')
-    type_val = type_elem.text.strip().lower() if type_elem is not None and type_elem.text else "unknown"
-    name_elem = net_obj.find('name')
-    obj_name = name_elem.text.strip() if name_elem is not None and name_elem.text else "unknown"
-    if type_val == "group":
-        unique_key = obj_name
-    else:
-        unique_key = details_value if details_value.strip() != "" else obj_name
-
-    norm_key = normalize_key(unique_key)
-    if norm_key in server_details_to_id:
-        return server_details_to_id[norm_key]
-
-    # Sprawdzamy w globalnym external dictionary
-    ext_val = get_external_from_dict(norm_key)
-    if ext_val is not None:
-        source = ext_dict[norm_key][3]
-        print(f"[INFO] External server found for key '{norm_key}' in {source}: {ext_val}")
-        record = {
-            "name": obj_name,
-            "details": details_value,
-            "comment": "",
-            "member id": "",
-            "application name": source
-        }
-        write_external_record_to_sheet(record, ext_val, source)
-        server_details_to_id[norm_key] = ext_val
-        return ext_val
-
-    if type_val == "group":
-        member_ids = []
-        for member in net_obj.findall('member'):
-            member_id_elem = member.find('id')
-            if member_id_elem is None or not member_id_elem.text:
-                continue
-            member_obj_id = member_id_elem.text.strip()
-            member_assigned_id = process_object(member_obj_id, securetrack_base, username, password, secureapp_cmdb, secureapp_nat)
-            if member_assigned_id is not None:
-                member_ids.append(str(member_assigned_id))
-        record = {
-            "name": obj_name,
-            "details": "group",
-            "comment": "",
-            "member id": ";".join(member_ids),
-            "application name": "External companies"
-        }
-        write_record_to_sheet(record)
-        server_id_by_obj[obj_id] = record["id"]
-        server_details_to_id[norm_key] = record["id"]
-        return record["id"]
-    else:
-        rec_name = obj_name if obj_name else details_value
-        record = {
-            "name": rec_name,
-            "details": details_value,
-            "comment": "",
-            "member id": "",
-            "application name": "External companies"
-        }
-        write_record_to_sheet(record)
-        server_id_by_obj[obj_id] = record["id"]
-        server_details_to_id[norm_key] = record["id"]
-        return record["id"]
-
-# ===============================
-# FUNKCJE DLA POŁĄCZEŃ (connections)
-def write_connection_record(record):
-    global current_row_connections, connections_sheet, connections_id_counter
-    row_data = [
-        record.get("id"),
-        record.get("name"),
-        record.get("comment"),
-        record.get("application name"),
-        record.get("sourceIDs"),
-        record.get("service IDs"),
-        record.get("destination IDs")
-    ]
-    for col_index, value in enumerate(row_data, start=1):
-        connections_sheet.cell(row=current_row_connections, column=col_index, value=value)
-    current_row_connections += 1
-    connections_id_counter += 1
-
-def process_connection(rule_elem, securetrack_base, username, password, secureapp_cmdb, secureapp_nat):
-    global connections_id_counter
-    name_elem = rule_elem.find('name')
-    conn_name = name_elem.text.strip() if name_elem is not None and name_elem.text else ""
-    uid_elem = rule_elem.find('uid')
-    app_name = uid_elem.text.strip() if uid_elem is not None and uid_elem.text else ""
-    src_ids = process_rule_networks(rule_elem, securetrack_base, username, password, secureapp_cmdb, secureapp_nat, "src_network")
-    dst_ids = process_rule_networks(rule_elem, securetrack_base, username, password, secureapp_cmdb, secureapp_nat, "dst_network")
-    svc_ids = process_rule_services(rule_elem, securetrack_base, username, password)
-    record = {
-        "id": connections_id_counter,
-        "name": conn_name,
-        "comment": "",
-        "application name": app_name,
-        "sourceIDs": src_ids,
-        "service IDs": svc_ids,
-        "destination IDs": dst_ids
-    }
-    write_connection_record(record)
-
-# ===============================
-# FUNKCJE DLA OBIEKTÓW SIECIOWYCH W REGUŁACH – iterujemy przez WSZYSTKIE elementy <id> w danym polu (src_network/dst_network)
-def process_rule_networks(rule_elem, securetrack_base, username, password, secureapp_cmdb, secureapp_nat, field):
-    ids = []
-    for net_elem in rule_elem.findall(field):
-        for id_elem in net_elem.findall('id'):
-            if id_elem is not None and id_elem.text:
-                obj_id = id_elem.text.strip()
-                res = process_object(obj_id, securetrack_base, username, password, secureapp_cmdb, secureapp_nat)
-                if res is None:
-                    net_obj = get_network_object_by_id(obj_id, securetrack_base, username, password)
-                    details_value, from_class_name = resolve_network_object_address(net_obj)
-                    if details_value == "" or from_class_name:
-                        unique_key = net_obj.find('name').text.strip() if net_obj.find('name') is not None else ""
-                    else:
-                        unique_key = details_value
-                    norm_key = normalize_key(unique_key)
-                    found = get_external_id(norm_key, secureapp_cmdb)
-                    if found is None:
-                        found = get_external_id(norm_key, secureapp_nat)
-                    if found is None and norm_key in server_details_to_id:
-                        found = server_details_to_id[norm_key]
-                    res = found
-                if res is not None:
-                    ids.append(str(res))
-    return ";".join(ids)
-
-def process_rule_services(rule_elem, securetrack_base, username, password):
+    # Pobranie ID dla usług
     service_ids = []
-    dst_service_elem = rule_elem.find('dst_service')
-    if dst_service_elem is not None:
-        for id_elem in dst_service_elem.findall('id'):
-            if id_elem is not None and id_elem.text:
-                service_id = id_elem.text.strip()
-                res = process_service(service_id, securetrack_base, username, password)
-                if res is not None:
-                    service_ids.append(str(res))
-    return ";".join(service_ids)
+    for service in services:
+        service = service.strip()
+        if service in local_entries:
+            service_ids.append(local_entries[service])
+        else:
+            service_ids.append(service)  # Zakładamy, że ID usługi to nazwa usługi
 
-# ===============================
-# FUNKCJA GŁÓWNA
-def main():
-    global servers_sheet, services_sheet, connections_sheet, ext_dict
-    global current_row, current_row_services, current_row_connections
+    # Tworzenie wpisu w connections
+    connection_id = ws_connections.max_row
+    ws_connections.append([
+        connection_id,
+        f"Rule_{uid}",
+        "",
+        uid,
+        ";".join(src_ids),
+        ";".join(service_ids),
+        ";".join(dest_ids)
+    ])
+    rule_count += 1
 
-    with open('config.json', 'r') as f:
-        config = json.load(f)
-    tufin_config = config['tufin']
-    securetrack_base = tufin_config['securetrack_test_s2-d-sv-prod-sms']
-    username = tufin_config['username']
-    password = tufin_config['password']
-    secureapp_cmdb = tufin_config['secureapp_CMDB']
-    secureapp_nat = tufin_config['secureapp_NAT']
-
-    # Jeśli secureapp_cmdb/secureapp_nat nie są dict, spróbujmy je rozpakować
-    if not isinstance(secureapp_cmdb, dict):
-        try:
-            secureapp_cmdb = json.loads(secureapp_cmdb)
-        except Exception as e:
-            print(f"[ERROR] secureapp_CMDB: {e}")
-            secureapp_cmdb = {}
-    if not isinstance(secureapp_nat, dict):
-        try:
-            secureapp_nat = json.loads(secureapp_nat)
-        except Exception as e:
-            print(f"[ERROR] secureapp_NAT: {e}")
-            secureapp_nat = {}
-
-    # Budujemy globalny external dictionary
-    ext_dict = build_external_dict(secureapp_cmdb, secureapp_nat)
-
-    wb = openpyxl.load_workbook("import_applications_template.xlsx")
-    # Zapisujemy external dictionary do arkusza "external dictionary"
-    if "external dictionary" in wb.sheetnames:
-        external_dict_sheet = wb["external dictionary"]
-    else:
-        external_dict_sheet = wb.create_sheet("external dictionary")
-        headers = ["ID", "Name", "Details", "Application name"]
-        for col, header in enumerate(headers, start=1):
-            external_dict_sheet.cell(row=1, column=col, value=header)
-    write_external_dict_sheet(ext_dict, wb)
-
-    servers_sheet = wb["servers"]
-    services_sheet = wb["services"]
-    connections_sheet = wb["connections"]
-
-    current_row = 2
-    current_row_services = 257
-    current_row_connections = 2
-
-    rules_url = f"{securetrack_base}/rules"
-    rules_resp = requests.get(rules_url, auth=(username, password), verify=False)
-    rules_resp.raise_for_status()
-    rules_root = ET.fromstring(rules_resp.content)
-    total_rules = int(rules_root.find('count').text) if rules_root.find('count') is not None else 0
-    print(f"Łączna liczba reguł: {total_rules}")
-    processed = 0
-    for rule in rules_root.findall('rule'):
-        processed += 1
-        print(f"Przetworzono {processed} z {total_rules} reguł")
-        process_rule_networks(rule, securetrack_base, username, password, secureapp_cmdb, secureapp_nat, "src_network")
-        process_rule_networks(rule, securetrack_base, username, password, secureapp_cmdb, secureapp_nat, "dst_network")
-        process_rule_services(rule, securetrack_base, username, password)
-        process_connection(rule, securetrack_base, username, password, secureapp_cmdb, secureapp_nat)
-        if processed >= 10:
-            print("Przetworzono przykładowe 10 reguł. Zatrzymuję skrypt.")
-            break
-
-    wb.save("import_applications_template_modified.xlsx")
-    print("Zaktualizowano arkusze 'servers', 'services', 'connections' oraz 'external dictionary' w pliku import_applications_template_modified.xlsx")
-
-if __name__ == '__main__':
-    main()
+# === Zapisanie pliku Excel ===
+wb.save("import_applications_template_modified.xlsx")
+print("Zapisano zmiany do import_applications_template_modified.xlsx")
