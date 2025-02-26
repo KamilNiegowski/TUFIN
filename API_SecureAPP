@@ -15,7 +15,7 @@ server_id_by_obj = {}
 server_details_to_id = {}
 
 # ===============================
-# GLOBALNE ZMIENNE DLA USŁUG (services)
+# GLOBALNE ZMIENNE DLA USŁUG (services) – pozostają bez zmian
 services_added_id = 16430
 service_id_by_obj = {}
 service_details_to_id = {}
@@ -31,7 +31,7 @@ services_sheet = None
 connections_sheet = None
 external_dict_sheet = None
 current_row = 2            # Arkusz "servers" – wiersze zaczynają się od 2
-current_row_services = 257 # Arkusz "services" – nowe rekordy dodajemy od wiersza 257
+current_row_services = 257 # Arkusz "services" – nowe rekordy od 257
 current_row_connections = 2# Arkusz "connections" – nagłówki w wierszu 1
 current_row_ext = 2        # Arkusz "external dictionary" – wiersze od 2
 
@@ -45,31 +45,23 @@ def normalize_key(key):
 
 # ===============================
 # FUNKCJA BUDUJĄCA GLOBALNY external_dict
-def build_external_dict(secureapp_cmdb, secureapp_nat):
+def build_external_dict(secureapp_data, source_name):
     ext = {}
-    # Jeśli secureapp_cmdb nie jest dict, spróbuj załadować jako JSON
-    if not isinstance(secureapp_cmdb, dict):
-        try:
-            secureapp_cmdb = json.loads(secureapp_cmdb)
-        except Exception as e:
-            print(f"[ERROR] secureapp_CMDB nie jest słownikiem: {e}")
-            secureapp_cmdb = {}
-    if not isinstance(secureapp_nat, dict):
-        try:
-            secureapp_nat = json.loads(secureapp_nat)
-        except Exception as e:
-            print(f"[ERROR] secureapp_NAT nie jest słownikiem: {e}")
-            secureapp_nat = {}
-    if isinstance(secureapp_cmdb, dict):
-        for k, v in secureapp_cmdb.items():
-            norm = normalize_key(k)
-            # Zakładamy, że Name i Details są równe oryginalnemu kluczowi
-            ext[norm] = (v, k, k, "secureapp_cmdb")
-    if isinstance(secureapp_nat, dict):
-        for k, v in secureapp_nat.items():
-            norm = normalize_key(k)
-            if norm not in ext:
-                ext[norm] = (v, k, k, "secureapp_nat")
+    # Zakładamy, że dane mają strukturę: {"network_objects": {"network_object": [list_of_objects]}}
+    try:
+        objs = secureapp_data.get("network_objects", {}).get("network_object", [])
+        # Upewnij się, że mamy listę
+        if not isinstance(objs, list):
+            objs = [objs]
+        for obj in objs:
+            # Używamy pola "ip" jako klucza, jeśli istnieje, w przeciwnym razie "name"
+            key = obj.get("ip", "") or obj.get("name", "")
+            norm = normalize_key(key)
+            # Dla naszych celów:
+            # ID – obj["id"], Name – obj["name"], Details – key
+            ext[norm] = (obj.get("id"), obj.get("name", ""), key, source_name)
+    except Exception as e:
+        print(f"[ERROR] Błąd przy budowaniu external_dict z {source_name}: {e}")
     return ext
 
 # ===============================
@@ -186,7 +178,7 @@ def write_external_record_to_sheet(record, ext_id, ext_source):
     current_row += 1
 
 # ===============================
-# FUNKCJE DLA USŁUG (services) – bez zmian
+# FUNKCJE DLA USŁUG (services) – pozostają bez zmian
 def get_service_by_id(service_id, securetrack_base, username, password):
     url = f"{securetrack_base}/services/{service_id}"
     resp = requests.get(url, auth=(username, password), verify=False)
