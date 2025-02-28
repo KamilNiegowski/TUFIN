@@ -158,14 +158,12 @@ def resolve_network_object_address(net_obj_elem):
         last_ip_elem = net_obj_elem.find('last_ip')
         if first_ip_elem is not None and first_ip_elem.text and last_ip_elem is not None and last_ip_elem.text:
             result = f"{first_ip_elem.text.strip()}-{last_ip_elem.text.strip()}"
-    # Dla obiektów nietypowych (np. identity_role i innych, których typ nie należy do typowych) wynik duplicate check
-    # ma być oparty tylko na polu name. Jednak przy zapisie do arkusza w kolumnie details chcemy wpisać typ.
+    # Dla nietypowych obiektów – np. identity_role oraz innych, których typ nie należy do typowych
     if result == "":
         class_name_elem = net_obj_elem.find('class_name')
         if class_name_elem is not None and class_name_elem.text and class_name_elem.text.strip().lower() == "identity_role":
             result = name_elem.text.strip() if (name_elem is not None and name_elem.text) else "identity_role"
             obtained_from_class_name = True
-        # Dla innych nietypowych obiektów (gdzie obj_type nie należy do typowych)
         elif obj_type not in {"host", "subnet", "range", "group"}:
             result = obj_type if obj_type else "unknown"
             obtained_from_class_name = True
@@ -308,15 +306,14 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb_
     name_elem = net_obj.find('name')
     obj_name = name_elem.text.strip() if (name_elem is not None and name_elem.text) else "unknown"
 
-    # Pobieramy typ obiektu (np. "host", "subnet", "identity_role", etc.)
-    type_elem = net_obj.find('type')
-    obj_type = type_elem.text.strip().lower() if (type_elem is not None and type_elem.text) else ""
-    typical_types = {"host", "subnet", "range", "group"}
-
-    # Dla nietypowych obiektów (czyli identity_role lub innych, których typ nie jest typowy)
-    if obj_type not in typical_types:
-        duplicate_value = obj_name  # duplicate check opieramy tylko na name
-        record_details = obj_type if obj_type else "unknown"
+    # Dla obiektów typu identity_role (oraz innych nietypowych) używamy duplicate check tylko po name
+    # a przy zapisie w arkuszu w polu details wpisujemy odpowiednio typ obiektu
+    if from_class_name:
+        duplicate_value = obj_name
+        record_details = "identity_role"
+    elif net_obj.find('type') is not None and net_obj.find('type').text.strip().lower() not in {"host", "subnet", "range", "group"}:
+        duplicate_value = obj_name
+        record_details = net_obj.find('type').text.strip().lower()
     else:
         duplicate_value = details_value
         record_details = details_value
@@ -387,8 +384,8 @@ def process_rule_networks(rule_elem, securetrack_base, username, password, secur
 
 def process_rule_services(rule_elem, securetrack_base, username, password):
     service_ids = []
-    dst_service_elem = rule_elem.find('dst_service')
-    if dst_service_elem is not None:
+    # Poprawiliśmy tę funkcję, aby iterować po wszystkich elementach <dst_service>
+    for dst_service_elem in rule_elem.findall('dst_service'):
         for id_elem in dst_service_elem.findall('id'):
             if id_elem is not None and id_elem.text:
                 service_id = id_elem.text.strip()
