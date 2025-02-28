@@ -11,11 +11,11 @@ urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 # GLOBALNE ZMIENNE DLA OBIEKTÓW SIECIOWYCH (servers)
 servers_added_id = 3
 server_id_by_obj = {}
-# Lokalny cache rekordów zapisanych do arkusza
+# Lokalny cache rekordów dodanych do arkusza
 server_details_to_id = {}
 
 # GLOBALNY CACHE zewnętrznych obiektów pobranych z API
-external_servers = {}  # klucze: znormalizowane wartości (details lub name), wartość: ext_id
+external_servers = {}  # Klucze: znormalizowane wartości (details lub name), wartość: ext_id
 
 # GLOBALNE ZMIENNE DLA USŁUG (services)
 services_added_id = 16430
@@ -39,10 +39,10 @@ def normalize_key(key):
     return key.strip().lower() if key else ""
 
 # ------------------------------------------------------------------------------
-# Funkcja pomocnicza: sprawdza, czy rekord już istnieje lokalnie (najpierw po details, potem po name)
-def get_existing_server_id(details, name):
-    if details:
-        ext_id = server_details_to_id.get(normalize_key(details))
+# Funkcja pomocnicza: sprawdza, czy rekord już istnieje lokalnie (najpierw po danym kluczu, potem po name)
+def get_existing_server_id(dup_value, name):
+    if dup_value:
+        ext_id = server_details_to_id.get(normalize_key(dup_value))
         if ext_id:
             return ext_id
     if name:
@@ -135,16 +135,17 @@ def get_network_object_by_id(obj_id, securetrack_base, username, password):
 def resolve_network_object_address(net_obj_elem):
     obtained_from_class_name = False
     name_elem = net_obj_elem.find('name')
+    # Jeśli nazwa to "any" lub "all", zwracamy domyślny zakres
     if name_elem is not None and name_elem.text and name_elem.text.strip().lower() in ("any", "all"):
         return ("10.0.0.0/8", False)
     type_elem = net_obj_elem.find('type')
-    type_val = type_elem.text.strip().lower() if (type_elem is not None and type_elem.text) else None
+    obj_type = type_elem.text.strip().lower() if (type_elem is not None and type_elem.text) else ""
     result = ""
-    if type_val == "host":
+    if obj_type == "host":
         ip_elem = net_obj_elem.find('ip')
         if ip_elem is not None and ip_elem.text:
             result = ip_elem.text.strip()
-    elif type_val == "subnet":
+    elif obj_type == "subnet":
         ip_elem = net_obj_elem.find('ip')
         netmask_elem = net_obj_elem.find('netmask')
         if ip_elem is not None and ip_elem.text and netmask_elem is not None and netmask_elem.text:
@@ -152,20 +153,21 @@ def resolve_network_object_address(net_obj_elem):
             netmask = netmask_elem.text.strip()
             prefix = netmask_to_prefix(netmask)
             result = f"{subnet_ip}/{prefix}" if prefix is not None else subnet_ip
-    elif type_val == "range":
+    elif obj_type == "range":
         first_ip_elem = net_obj_elem.find('first_ip')
         last_ip_elem = net_obj_elem.find('last_ip')
         if first_ip_elem is not None and first_ip_elem.text and last_ip_elem is not None and last_ip_elem.text:
             result = f"{first_ip_elem.text.strip()}-{last_ip_elem.text.strip()}"
+    # Dla obiektów nietypowych (np. identity_role i innych, których typ nie należy do typowych) wynik duplicate check
+    # ma być oparty tylko na polu name. Jednak przy zapisie do arkusza w kolumnie details chcemy wpisać typ.
     if result == "":
         class_name_elem = net_obj_elem.find('class_name')
         if class_name_elem is not None and class_name_elem.text and class_name_elem.text.strip().lower() == "identity_role":
-            # Dla identity_role chcemy do duplicate check używać pola name,
-            # ale przy zapisie do arkusza w kolumnie details chcemy wpisać "identity_role"
-            if name_elem is not None and name_elem.text:
-                result = name_elem.text.strip()
-            else:
-                result = "identity_role"
+            result = name_elem.text.strip() if (name_elem is not None and name_elem.text) else "identity_role"
+            obtained_from_class_name = True
+        # Dla innych nietypowych obiektów (gdzie obj_type nie należy do typowych)
+        elif obj_type not in {"host", "subnet", "range", "group"}:
+            result = obj_type if obj_type else "unknown"
             obtained_from_class_name = True
     return (result, obtained_from_class_name)
 
@@ -306,26 +308,27 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb_
     name_elem = net_obj.find('name')
     obj_name = name_elem.text.strip() if (name_elem is not None and name_elem.text) else "unknown"
 
-    # Dla obiektów identity_role (from_class_name True) chcemy do duplicate check używać tylko name,
-    # ale przy zapisie do arkusza w polu details wpisać "identity_role".
-    if from_class_name:
-        duplicate_value = obj_name
-        record_details = "identity_role"
+    # Pobieramy typ obiektu (np. "host", "subnet", "identity_role", etc.)
+    type_elem = net_obj.find('type')
+    obj_type = type_elem.text.strip().lower() if (type_elem is not None and type_elem.text) else ""
+    typical_types = {"host", "subnet", "range", "group"}
+
+    # Dla nietypowych obiektów (czyli identity_role lub innych, których typ nie jest typowy)
+    if obj_type not in typical_types:
+        duplicate_value = obj_name  # duplicate check opieramy tylko na name
+        record_details = obj_type if obj_type else "unknown"
     else:
         duplicate_value = details_value
         record_details = details_value
 
-    # Sprawdzamy, czy rekord już istnieje lokalnie – po duplicate_value i po name
     existing = get_existing_server_id(duplicate_value, obj_name)
     if existing is not None:
         return existing
 
-    # Następnie sprawdzamy zewnętrzny cache
     ext_id = get_cached_external_id(duplicate_value, obj_name)
     if ext_id:
         return ext_id
 
-    # Jeśli nie znaleziono, tworzymy nowy rekord lokalnie
     if net_obj.find('type') is not None and net_obj.find('type').text.strip().lower() == "group":
         member_ids = []
         for member in net_obj.findall('member'):
@@ -353,7 +356,6 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb_
             "application name": "External companies"
         }
 
-    # Przed dodaniem rekordu jeszcze raz sprawdzamy, czy taki już nie istnieje
     existing = get_existing_server_id(duplicate_value, obj_name)
     if existing is not None:
         return existing
@@ -458,26 +460,27 @@ def main():
     # Ładujemy zewnętrzne obiekty z API do pamięci (cache)
     load_external_servers(secureapp_cmdb_url, secureapp_nat_url, username, password)
 
-    # Przetwarzamy tylko reguły, które spełniają wymóg polityki
-    rules_url = f"{securetrack_base}/rules"
-    rules_resp = requests.get(rules_url, auth=(username, password), verify=False)
+    # Przetwarzamy tylko reguły, które spełniają wymóg polityki.
+    rules_resp = requests.get(f"{securetrack_base}/rules", auth=(username, password), verify=False)
     rules_resp.raise_for_status()
     rules_root = ET.fromstring(rules_resp.content)
-    total_rules = int(rules_root.find('count').text) if rules_root.find('count') is not None else 0
+    all_rules = rules_root.findall('rule')
+    total_rules = len(all_rules)
     print(f"Łączna liczba reguł: {total_rules}")
-    processed = 0
-    for rule in rules_root.findall('rule'):
+    processed_valid = 0
+    for idx, rule in enumerate(all_rules, start=1):
         if not rule_has_valid_policy(rule):
+            print(f"Reguła {idx} z {total_rules} NIE spełnia polityki. Pomijam.")
             continue
-        processed += 1
-        print(f"Przetworzono {processed} z {total_rules} reguł (zgodne z polityką)")
+        processed_valid += 1
+        print(f"Przetwarzam regułę {idx} z {total_rules} (zgodna z polityką; przetworzono {processed_valid} reguł).")
         process_rule_networks(rule, securetrack_base, username, password, secureapp_cmdb_url, secureapp_nat_url, "src_network")
         process_rule_networks(rule, securetrack_base, username, password, secureapp_cmdb_url, secureapp_nat_url, "dst_network")
         process_rule_services(rule, securetrack_base, username, password)
         process_connection(rule, securetrack_base, username, password, secureapp_cmdb_url, secureapp_nat_url)
-        if processed % 100 == 0:
+        if processed_valid % 100 == 0:
             wb.save("import_applications_template_modified.xlsx")
-            print(f"Zapisano dane po przetworzeniu {processed} reguł.")
+            print(f"Zapisano dane po przetworzeniu {processed_valid} reguł zgodnych z polityką.")
     wb.save("import_applications_template_modified.xlsx")
     print("Zaktualizowano arkusze 'servers', 'services' i 'connections' w pliku import_applications_template_modified.xlsx")
 
