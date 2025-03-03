@@ -39,7 +39,7 @@ def normalize_key(key):
     return key.strip().lower() if key else ""
 
 # ------------------------------------------------------------------------------
-# Funkcja pomocnicza: sprawdza, czy rekord już istnieje lokalnie (najpierw po danym kluczu, potem po name)
+# Funkcja pomocnicza: sprawdza, czy rekord już istnieje lokalnie (duplicate check)
 def get_existing_server_id(dup_value, name):
     if dup_value:
         ext_id = server_details_to_id.get(normalize_key(dup_value))
@@ -113,29 +113,14 @@ def rule_has_valid_policy(rule_elem):
     return policy_name in allowed
 
 # ------------------------------------------------------------------------------
-# Funkcje związane z przetwarzaniem obiektów sieciowych i zapisem do arkusza
-def netmask_to_prefix(netmask):
-    parts = netmask.split('.')
-    if len(parts) != 4:
-        return None
-    binary_str = ''.join(format(int(part), '08b') for part in parts)
-    prefix_length = binary_str.count('1')
-    return str(prefix_length)
-
-def get_network_object_by_id(obj_id, securetrack_base, username, password):
-    url = f"{securetrack_base}/network_objects/{obj_id}"
-    resp = requests.get(url, auth=(username, password), verify=False)
-    resp.raise_for_status()
-    xml_root = ET.fromstring(resp.content)
-    net_obj = xml_root.find('network_object')
-    if net_obj is None:
-        net_obj = xml_root.find('.//network_object')
-    return net_obj
-
+# Funkcja przetwarzająca adres obiektu
+# Dla podstawowych typów (host, subnet, range, group) wynik to odpowiednio adres IP, subnet lub zakres.
+# Dla obiektów nietypowych (czyli gdy obj_type nie należy do podstawowych) sprawdzamy pole class_name.
+# Jeśli class_name jest dostępne, wynik to ta wartość.
+# Jeśli nie, wynik będzie pusty.
 def resolve_network_object_address(net_obj_elem):
-    obtained_from_class_name = False
+    obtained_from_non_basic = False
     name_elem = net_obj_elem.find('name')
-    # Jeśli nazwa to "any" lub "all", zwracamy domyślny zakres
     if name_elem is not None and name_elem.text and name_elem.text.strip().lower() in ("any", "all"):
         return ("10.0.0.0/8", False)
     type_elem = net_obj_elem.find('type')
@@ -158,16 +143,16 @@ def resolve_network_object_address(net_obj_elem):
         last_ip_elem = net_obj_elem.find('last_ip')
         if first_ip_elem is not None and first_ip_elem.text and last_ip_elem is not None and last_ip_elem.text:
             result = f"{first_ip_elem.text.strip()}-{last_ip_elem.text.strip()}"
-    # Dla nietypowych obiektów – np. identity_role oraz innych, których typ nie należy do typowych
-    if result == "":
+    # Dla nietypowych obiektów (czyli gdy obj_type nie należy do podstawowych: host, subnet, range, group)
+    if obj_type not in {"host", "subnet", "range", "group"}:
         class_name_elem = net_obj_elem.find('class_name')
-        if class_name_elem is not None and class_name_elem.text and class_name_elem.text.strip().lower() == "identity_role":
-            result = name_elem.text.strip() if (name_elem is not None and name_elem.text) else "identity_role"
-            obtained_from_class_name = True
-        elif obj_type not in {"host", "subnet", "range", "group"}:
-            result = obj_type if obj_type else "unknown"
-            obtained_from_class_name = True
-    return (result, obtained_from_class_name)
+        if class_name_elem is not None and class_name_elem.text and class_name_elem.text.strip():
+            result = class_name_elem.text.strip()
+        else:
+            # Jeśli class_name jest puste, wynik pozostaje pusty
+            result = ""
+        obtained_from_non_basic = True
+    return (result, obtained_from_non_basic)
 
 def write_record_to_sheet(record):
     global current_row, servers_sheet, servers_added_id
@@ -300,23 +285,17 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb_
     net_obj = get_network_object_by_id(obj_id, securetrack_base, username, password)
     if net_obj is None:
         return None
-    details_value, from_class_name = resolve_network_object_address(net_obj)
-    if details_value is None:
-        details_value = ""
+    result, non_basic = resolve_network_object_address(net_obj)
+    if result is None:
+        result = ""
     name_elem = net_obj.find('name')
     obj_name = name_elem.text.strip() if (name_elem is not None and name_elem.text) else "unknown"
 
-    # Dla obiektów typu identity_role (oraz innych nietypowych) używamy duplicate check tylko po name
-    # a przy zapisie w arkuszu w polu details wpisujemy odpowiednio typ obiektu
-    if from_class_name:
+    # Dla obiektów nietypowych (non_basic True) duplicate check opieramy wyłącznie na polu name.
+    if non_basic:
         duplicate_value = obj_name
-        record_details = "identity_role"
-    elif net_obj.find('type') is not None and net_obj.find('type').text.strip().lower() not in {"host", "subnet", "range", "group"}:
-        duplicate_value = obj_name
-        record_details = net_obj.find('type').text.strip().lower()
     else:
-        duplicate_value = details_value
-        record_details = details_value
+        duplicate_value = result
 
     existing = get_existing_server_id(duplicate_value, obj_name)
     if existing is not None:
@@ -347,7 +326,7 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb_
         rec_name = obj_name if obj_name else duplicate_value
         record = {
             "name": rec_name,
-            "details": record_details,
+            "details": result,
             "comment": "",
             "member id": "",
             "application name": "External companies"
@@ -375,16 +354,16 @@ def process_rule_networks(rule_elem, securetrack_base, username, password, secur
                 res = process_object(obj_id, securetrack_base, username, password, secureapp_cmdb_url, secureapp_nat_url)
                 if res is None:
                     net_obj = get_network_object_by_id(obj_id, securetrack_base, username, password)
-                    details_value, from_class_name = resolve_network_object_address(net_obj)
-                    name_val = net_obj.find('name').text.strip() if net_obj.find('name') is not None else details_value
-                    res = get_cached_external_id(details_value, name_val)
+                    result_val, non_basic = resolve_network_object_address(net_obj)
+                    name_val = net_obj.find('name').text.strip() if net_obj.find('name') is not None else result_val
+                    res = get_cached_external_id(result_val, name_val)
                 if res is not None:
                     ids.append(str(res))
     return ";".join(ids)
 
 def process_rule_services(rule_elem, securetrack_base, username, password):
     service_ids = []
-    # Poprawiliśmy tę funkcję, aby iterować po wszystkich elementach <dst_service>
+    # Iterujemy po wszystkich elementach <dst_service>
     for dst_service_elem in rule_elem.findall('dst_service'):
         for id_elem in dst_service_elem.findall('id'):
             if id_elem is not None and id_elem.text:
