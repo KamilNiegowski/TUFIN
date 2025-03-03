@@ -39,6 +39,16 @@ def normalize_key(key):
     return key.strip().lower() if key else ""
 
 # ------------------------------------------------------------------------------
+# Funkcja przeliczająca maskę sieciową na prefix (np. 255.255.255.0 -> "24")
+def netmask_to_prefix(netmask):
+    parts = netmask.split('.')
+    if len(parts) != 4:
+        return None
+    binary_str = ''.join(format(int(part), '08b') for part in parts)
+    prefix_length = binary_str.count('1')
+    return str(prefix_length)
+
+# ------------------------------------------------------------------------------
 # Funkcja pomocnicza: sprawdza, czy rekord już istnieje lokalnie (duplicate check)
 def get_existing_server_id(dup_value, name):
     if dup_value:
@@ -114,8 +124,8 @@ def rule_has_valid_policy(rule_elem):
 
 # ------------------------------------------------------------------------------
 # Funkcja przetwarzająca obiekty sieciowe
-# Dla typowych obiektów (host, subnet, range, group) wynik to adres (IP, subnet, zakres).
-# Dla obiektów nietypowych sprawdzamy pole class_name – jeżeli nie ma wypełnionego, wynik jest pusty.
+# Dla podstawowych typów (host, subnet, range, group) wynik to adres (np. IP, subnet, zakres).
+# Dla obiektów nietypowych – sprawdzamy pole class_name; jeśli puste, zwracamy pusty ciąg.
 def resolve_network_object_address(net_obj_elem):
     obtained_from_non_basic = False
     name_elem = net_obj_elem.find('name')
@@ -141,7 +151,7 @@ def resolve_network_object_address(net_obj_elem):
         last_ip_elem = net_obj_elem.find('last_ip')
         if first_ip_elem is not None and first_ip_elem.text and last_ip_elem is not None and last_ip_elem.text:
             result = f"{first_ip_elem.text.strip()}-{last_ip_elem.text.strip()}"
-    # Dla nietypowych obiektów – jeśli obj_type nie należy do podstawowych
+    # Dla nietypowych obiektów – jeżeli obj_type nie należy do podstawowych, sprawdzamy class_name.
     if obj_type not in {"host", "subnet", "range", "group"}:
         class_name_elem = net_obj_elem.find('class_name')
         if class_name_elem is not None and class_name_elem.text and class_name_elem.text.strip():
@@ -152,7 +162,7 @@ def resolve_network_object_address(net_obj_elem):
     return (result, obtained_from_non_basic)
 
 # ------------------------------------------------------------------------------
-# Funkcja get_network_object_by_id – pobiera obiekt z API na podstawie ID
+# Funkcja pobierająca obiekt sieciowy na podstawie ID
 def get_network_object_by_id(obj_id, securetrack_base, username, password):
     url = f"{securetrack_base}/network_objects/{obj_id}"
     resp = requests.get(url, auth=(username, password), verify=False)
