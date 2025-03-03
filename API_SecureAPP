@@ -113,11 +113,10 @@ def rule_has_valid_policy(rule_elem):
     return policy_name in allowed
 
 # ------------------------------------------------------------------------------
-# Funkcja przetwarzająca adres obiektu
-# Dla podstawowych typów (host, subnet, range, group) wynik to odpowiednio adres IP, subnet lub zakres.
+# Funkcja przetwarzająca obiekty sieciowe – pobiera typ obiektu i zwraca wynik dla duplicate check
+# Dla podstawowych typów (host, subnet, range, group) wynik to adres (np. IP, subnet, zakres).
 # Dla obiektów nietypowych (czyli gdy obj_type nie należy do podstawowych) sprawdzamy pole class_name.
-# Jeśli class_name jest dostępne, wynik to ta wartość.
-# Jeśli nie, wynik będzie pusty.
+# Jeśli pole class_name jest niepuste, zwracamy tę wartość; jeśli puste – zwracamy pusty ciąg.
 def resolve_network_object_address(net_obj_elem):
     obtained_from_non_basic = False
     name_elem = net_obj_elem.find('name')
@@ -143,14 +142,13 @@ def resolve_network_object_address(net_obj_elem):
         last_ip_elem = net_obj_elem.find('last_ip')
         if first_ip_elem is not None and first_ip_elem.text and last_ip_elem is not None and last_ip_elem.text:
             result = f"{first_ip_elem.text.strip()}-{last_ip_elem.text.strip()}"
-    # Dla nietypowych obiektów (czyli gdy obj_type nie należy do podstawowych: host, subnet, range, group)
+    # Dla obiektów nietypowych (tj. gdy obj_type nie należy do podstawowych)
     if obj_type not in {"host", "subnet", "range", "group"}:
         class_name_elem = net_obj_elem.find('class_name')
         if class_name_elem is not None and class_name_elem.text and class_name_elem.text.strip():
             result = class_name_elem.text.strip()
         else:
-            # Jeśli class_name jest puste, wynik pozostaje pusty
-            result = ""
+            result = ""  # Jeżeli brak wartości w class_name, pole details pozostanie puste
         obtained_from_non_basic = True
     return (result, obtained_from_non_basic)
 
@@ -171,7 +169,7 @@ def write_record_to_sheet(record):
     servers_added_id += 1
 
 # ------------------------------------------------------------------------------
-# Funkcje związane z przetwarzaniem usług – pozostają bez zmian
+# Funkcje związane z usługami – pozostają bez zmian
 def get_service_by_id(service_id, securetrack_base, username, password):
     url = f"{securetrack_base}/services/{service_id}"
     resp = requests.get(url, auth=(username, password), verify=False)
@@ -291,7 +289,7 @@ def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb_
     name_elem = net_obj.find('name')
     obj_name = name_elem.text.strip() if (name_elem is not None and name_elem.text) else "unknown"
 
-    # Dla obiektów nietypowych (non_basic True) duplicate check opieramy wyłącznie na polu name.
+    # Dla obiektów nietypowych duplicate check opieramy tylko na polu name, w przeciwnym razie na wyniku (np. adresie)
     if non_basic:
         duplicate_value = obj_name
     else:
@@ -363,7 +361,6 @@ def process_rule_networks(rule_elem, securetrack_base, username, password, secur
 
 def process_rule_services(rule_elem, securetrack_base, username, password):
     service_ids = []
-    # Iterujemy po wszystkich elementach <dst_service>
     for dst_service_elem in rule_elem.findall('dst_service'):
         for id_elem in dst_service_elem.findall('id'):
             if id_elem is not None and id_elem.text:
