@@ -130,7 +130,7 @@ def resolve_network_object_address(net_obj_elem):
     obtained_from_non_basic = False
     name_elem = net_obj_elem.find('name')
     if name_elem is not None and name_elem.text and name_elem.text.strip().lower() in ("any", "all"):
-        return ("10.0.0.0/8", False)
+        return ("ANY", False)
     type_elem = net_obj_elem.find('type')
     obj_type = type_elem.text.strip().lower() if (type_elem is not None and type_elem.text) else ""
     result = ""
