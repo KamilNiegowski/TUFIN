@@ -9,7 +9,7 @@ from requests.auth import HTTPBasicAuth
 from requests.exceptions import Timeout, ConnectionError, HTTPError
 from urllib3.exceptions import InsecureRequestWarning
 
-# --- 1) Wczytaj config.json (masz już ten nagłówek u siebie) ---
+# --- 1) Wczytaj config.json ---
 try:
     with open('config.json', 'r', encoding='utf-8') as f:
         config = json.load(f)
@@ -23,8 +23,8 @@ except json.JSONDecodeError as e:
 try:
     username = config['tufin']['username']
     password = config['tufin']['password']
-    base_url = config['tufin']['change_test'].rstrip('/')
-    csv_path = config['tufin']['uids_csv']          # ścieżka do CSV z kolumną 'uid'
+    base_url = config['tufin']['secure_track_test'].rstrip('/')
+    csv_path = config['tufin']['uids_csv']
     SUFFIX = config['tufin'].get('suffix', 'Approved by SOC (2025-09-10)')
     VERIFY_TLS = bool(config['tufin'].get('verify_tls', False))
 except KeyError as e:
@@ -39,7 +39,7 @@ session.verify = VERIFY_TLS
 if not VERIFY_TLS:
     warnings.simplefilter('ignore', InsecureRequestWarning)
 
-# --- 2) Pomocnicze: retry/backoff ---
+# --- 2) Retry / backoff helpers ---
 def _backoff(attempt: int) -> float:
     return 1.5 * (2 ** attempt) + 0.1 * attempt
 
@@ -57,7 +57,7 @@ def _req(method: str, url: str, **kwargs) -> requests.Response:
             print(f"[warn] {method} {url} failed ({e}); retry za {d:.1f}s")
             time.sleep(d)
 
-# --- 3) UID -> (device_id, rule_id) przez rule_search ---
+# --- 3) UID → (device_id, rule_id) ---
 def find_by_uid(uid: str) -> Tuple[str, str]:
     params = {"search_text": f"uid:{uid}", "start": 0, "count": 1}
     url1 = f"{REST_BASE}/rule_search.json"
@@ -77,25 +77,21 @@ def find_by_uid(uid: str) -> Tuple[str, str]:
         raise RuntimeError(f"Nie mogę odczytać device_id/rule_id dla UID={uid}: {rec}")
     return str(device_id), str(rule_id)
 
-# --- 4) GET /documentation.json (z wrapperem 'rule_documentation') ---
+# --- 4) GET rule_documentation →
 def get_rule_doc(device_id: str, rule_id: str) -> Dict:
     url = f"{REST_BASE}/devices/{device_id}/rules/{rule_id}/documentation.json"
     r = _req("GET", url, auth=auth)
     if r.status_code == 404:
-        r = _req("GET", url[:-5], auth=auth)  # bez .json
+        r = _req("GET", url[:-5], auth=auth)
     r.raise_for_status()
     try:
         payload = r.json()
     except ValueError:
         payload = {}
-    # Spodziewamy się {"rule_documentation": {...}}
     rd = payload.get("rule_documentation")
-    if isinstance(rd, dict):
-        return rd
-    # Fallback: niektóre wydania mogą zwracać „spłaszczone” pola
-    return payload
+    return rd if isinstance(rd, dict) else payload
 
-# --- 5) Składanie new_comment z '\n' (JSON newline), bez duplikacji suffixu ---
+# --- 5) Dodawanie suffixu (z \n) ---
 def append_suffix_line(current: str, suffix: str) -> str:
     current = current or ""
     trimmed = current.rstrip("\r\n")
@@ -103,12 +99,11 @@ def append_suffix_line(current: str, suffix: str) -> str:
         return current
     if not trimmed:
         return suffix
-    # wymuszamy \n (JSON)
     if current.endswith("\n") or current.endswith("\r\n"):
         return current + suffix
     return current + "\n" + suffix
 
-# --- 6) PUT tylko {"rule_documentation":{"comment": "..."}}
+# --- 6) PUT z wrapperem rule_documentation only comment ---
 def put_comment_wrapper(device_id: str, rule_id: str, new_comment: str) -> int:
     url = f"{REST_BASE}/devices/{device_id}/rules/{rule_id}/documentation.json"
     body = {"rule_documentation": {"comment": new_comment}}
@@ -118,7 +113,7 @@ def put_comment_wrapper(device_id: str, rule_id: str, new_comment: str) -> int:
     r.raise_for_status()
     return r.status_code
 
-# --- 7) CSV z uid ---
+# --- 7) Czytanie CSV z uid ---
 def read_uids_from_csv(path: str):
     uids = []
     with open(path, 'r', encoding='utf-8-sig', newline='') as f:
@@ -132,10 +127,10 @@ def read_uids_from_csv(path: str):
                 uids.append(v)
     return uids
 
-# --- 8) Główna pętla ---
+# --- 8) Obsługa pojedynczego UID ---
 def process_uid(uid: str) -> str:
     device_id, rule_id = find_by_uid(uid)
-    rd = get_rule_doc(device_id, rule_id)          # dict z polami dokumentacji
+    rd = get_rule_doc(device_id, rule_id)
     before = rd.get("comment") or ""
     after = append_suffix_line(before, SUFFIX)
     if after == before:
@@ -143,6 +138,7 @@ def process_uid(uid: str) -> str:
     code = put_comment_wrapper(device_id, rule_id, after)
     return f"{uid}: updated ({code})"
 
+# --- 9) Główna pętla ---
 def main():
     print(f"TOS={base_url}  CSV={csv_path}  verifyTLS={VERIFY_TLS}")
     uids = read_uids_from_csv(csv_path)
@@ -153,8 +149,10 @@ def main():
         try:
             res = process_uid(uid)
             print(res)
-            if ": updated" in res: updated += 1
-            elif ": no_change" in res: unchanged += 1
+            if ": updated" in res:
+                updated += 1
+            elif ": no_change" in res:
+                unchanged += 1
         except Exception as e:
             print(f"{uid}: ERROR - {e}")
             errors += 1
