@@ -10,7 +10,15 @@ from requests.auth import HTTPBasicAuth
 from requests.exceptions import Timeout, ConnectionError, HTTPError
 from urllib3.exceptions import InsecureRequestWarning
 
-# ----------------- CONFIG -----------------
+# ----------------- STAŁE KONFIGURACYJNE -----------------
+# 🔧 tu ustawiasz parametry działania skryptu
+DEVICE_ID  = "715"   # ID urządzenia
+PAGE_SIZE  = 500     # liczba reguł pobieranych na stronę
+UIDS_CSV   = "uids.csv"  # plik CSV z kolumną uid/UID
+SUFFIX     = "Approved by SOC (2025-09-10)"  # dopisywany tekst
+VERIFY_TLS = False   # czy weryfikować certyfikat TLS
+
+# ----------------- KONFIG: tylko dane do logowania -----------------
 try:
     with open('config.json', 'r', encoding='utf-8') as f:
         cfg = json.load(f)
@@ -22,14 +30,9 @@ except json.JSONDecodeError as e:
     raise SystemExit(1)
 
 try:
-    USERNAME   = cfg['tufin']['username']
-    PASSWORD   = cfg['tufin']['password']
-    BASE_URL   = cfg['tufin']['secure_track_test'].rstrip('/')
-    CSV_PATH   = cfg['tufin']['uids_csv']                      # CSV z kolumną 'uid' lub 'UID'
-    SUFFIX     = cfg['tufin'].get('suffix', 'Approved by SOC (2025-09-10)')
-    VERIFY_TLS = bool(cfg['tufin'].get('verify_tls', False))
-    DEVICE_ID  = str(cfg['tufin'].get('device_id_expected', 715))  # pracujemy tylko na tym urządzeniu
-    PAGE_SIZE  = int(cfg['tufin'].get('page_size', 500))           # możesz zwiększyć np. do 1000
+    USERNAME = cfg['tufin']['username']
+    PASSWORD = cfg['tufin']['password']
+    BASE_URL = cfg['tufin']['secure_track_test'].rstrip('/')
 except KeyError as e:
     print(f"Brak wymaganego klucza w config.json: {e}")
     raise SystemExit(1)
@@ -54,106 +57,60 @@ def _req(method: str, url: str, **kwargs) -> requests.Response:
             if r.status_code in (429, 502, 503, 504):
                 raise HTTPError(f"transient status {r.status_code}", response=r)
             return r
-        except (Timeout, ConnectionError, HTTPError) as e:
+        except (Timeout, ConnectionError, HTTPError):
             if attempt == 4:
                 raise
             time.sleep(_backoff(attempt))
 
-def _normalize_uid(u: str) -> str:
-    """Usuwa klamry {}, białe znaki i robi lowercase, by porównanie było niezawodne."""
-    if not u:
-        return ""
-    u = u.strip()
-    if u.startswith("{") and u.endswith("}"):
-        u = u[1:-1]
-    return u.strip().lower()
-
-# ----------------- DEVICE-SCOPED RULES (JSON lub XML) -----------------
-def _xml_get_int(root: ET.Element, tag: str) -> Optional[int]:
+# ----------------- DEVICE-SCOPED RULES (XML) -----------------
+def _xml_int(root: ET.Element, tag: str) -> Optional[int]:
     node = root.find(f".//{{*}}{tag}")
     if node is not None:
         txt = (node.text or "").strip()
-        if txt.isdigit():
-            return int(txt)
         try:
             return int(float(txt))
         except Exception:
             return None
     return None
 
-def iter_device_rules(device_id: str, page_size: int) -> Iterable[Dict]:
+def iter_device_rules_xml(device_id: str, page_size: int) -> Iterable[Dict]:
     """
-    Iteruje reguły na urządzeniu przez paginację:
-      GET /securetrack/api/devices/{device_id}/rules(.json)?start=&count=
-    Zwraca słowniki z co najmniej 'id' i 'uid'.
+    Iteruje po stronach XML:
+      GET /securetrack/api/devices/{device_id}/rules?start=&count=
+    Zwraca dict-y z 'id' i 'uid'.
     """
     start = 0
     while True:
-        params = {"start": start, "count": page_size}
-        url_json = f"{REST_BASE}/devices/{device_id}/rules.json"
-        r = _req("GET", url_json, params=params, auth=AUTH)
-
-        # XML fallback (brak .json lub Content-Type: xml)
-        if r.status_code == 404 or "xml" in r.headers.get("Content-Type", "").lower():
-            url_xml = f"{REST_BASE}/devices/{device_id}/rules"
-            r = _req("GET", url_xml, params=params, auth=AUTH)
-            r.raise_for_status()
-            root = ET.fromstring(r.text)
-
-            rules_xml = root.findall(".//{*}rule")
-            for node in rules_xml:
-                rid = (node.findtext("{*}id") or "").strip()
-                uid = (node.findtext("{*}uid") or "").strip()
-                yield {"id": rid, "uid": uid}
-
-            # spróbuj użyć total z XML (jeśli jest) — w wielu wersjach w nagłówku są <count> i/lub <total>
-            total = _xml_get_int(root, "total")
-            start += page_size
-            if total is not None and start >= total:
-                break
-            # fallback: brak 'total' → jeśli ostatnia strona krótsza niż page_size, kończymy
-            if total is None and len(rules_xml) < page_size:
-                break
-
-            continue  # następna strona
-
-        # JSON
+        url = f"{REST_BASE}/devices/{device_id}/rules"
+        r = _req("GET", url, params={"start": start, "count": page_size}, auth=AUTH)
         r.raise_for_status()
-        payload = r.json()
-        rules = payload.get("rules") or payload.get("values") or payload
-        if isinstance(rules, dict):
-            rules = [rules]
-        if not isinstance(rules, list):
-            raise RuntimeError(f"Nieznana struktura JSON rules: {type(rules)}")
+        root = ET.fromstring(r.text)
 
-        for rule in rules:
-            if isinstance(rule, dict):
-                yield rule
+        rules_xml = root.findall(".//{*}rule")
+        for node in rules_xml:
+            rid = (node.findtext("{*}id") or "").strip()
+            uid = (node.findtext("{*}uid") or "").strip()
+            yield {"id": rid, "uid": uid}
 
-        total = payload.get("total")
+        total = _xml_int(root, "total")
         start += page_size
-        if total is not None and start >= int(total):
+        if total is not None and start >= total:
             break
-        if total is None and len(rules) < page_size:
+        if total is None and len(rules_xml) < page_size:
             break
 
-def find_rule_id_on_device_by_uid(device_id: str, uid_raw: str) -> str:
-    target = _normalize_uid(uid_raw)
-    for rule in iter_device_rules(device_id, PAGE_SIZE):
-        rule_uid_norm = _normalize_uid(str(rule.get("uid") or ""))
-        if rule_uid_norm == target:
-            rid = str(rule.get("id") or rule.get("rule_id") or "").strip()
+def find_rule_id_on_device_by_uid(device_id: str, uid_exact: str) -> str:
+    target = (uid_exact or "").strip()  # UID z CSV = UID w XML (z klamrami)
+    for rule in iter_device_rules_xml(device_id, PAGE_SIZE):
+        if (rule.get("uid") or "").strip() == target:
+            rid = (rule.get("id") or "").strip()
             if not rid:
-                raise RuntimeError(f"Znaleziono UID={uid_raw}, ale brak id w rekordzie: {rule}")
+                raise RuntimeError(f"Znaleziono UID={uid_exact}, ale brak <id> w XML")
             return rid
-    raise RuntimeError(f"Na urządzeniu {device_id} nie znalazłem reguły z UID={uid_raw}")
+    raise RuntimeError(f"Na urządzeniu {device_id} nie znaleziono reguły z UID={uid_exact}")
 
 # ----------------- RULE DOCUMENTATION -----------------
 def get_rule_doc(device_id: str, rule_id: str) -> Dict:
-    """
-    GET /devices/{device_id}/rules/{rule_id}/documentation.json
-    Zwraca dict (wrapper 'rule_documentation' jeśli obecny).
-    """
     url = f"{REST_BASE}/devices/{device_id}/rules/{rule_id}/documentation.json"
     r = _req("GET", url, auth=AUTH)
     if r.status_code == 404:
@@ -163,23 +120,16 @@ def get_rule_doc(device_id: str, rule_id: str) -> Dict:
     return data.get("rule_documentation") if isinstance(data, dict) and "rule_documentation" in data else data
 
 def put_comment_only(device_id: str, rule_id: str, new_comment: str) -> int:
-    """
-    PUT /devices/{device_id}/rules/{rule_id}/documentation.json
-    Body (minimalne): {"rule_documentation":{"comment":"..."}}
-    """
     url = f"{REST_BASE}/devices/{device_id}/rules/{rule_id}/documentation.json"
     body = {"rule_documentation": {"comment": new_comment}}
     r = _req("PUT", url, json=body, auth=AUTH)
     if r.status_code == 404:
         r = _req("PUT", url[:-5], json=body, auth=AUTH)
     r.raise_for_status()
-    return r.status_code  # zwykle 204
+    return r.status_code
 
 # ----------------- TEXT APPEND -----------------
 def append_suffix_json_nl(current: str, suffix: str) -> str:
-    """
-    Dokleja suffix w nowej linii używając '\n' (JSON newline), bez duplikacji.
-    """
     current = current or ""
     trimmed = current.rstrip("\r\n")
     if trimmed.endswith(suffix):
@@ -204,10 +154,10 @@ def read_uids(csv_file: str):
 
 # ----------------- MAIN -----------------
 def main():
-    print(f"TOS={BASE_URL}  device_id={DEVICE_ID}  CSV={CSV_PATH}  page_size={PAGE_SIZE}  verifyTLS={VERIFY_TLS}")
+    print(f"TOS={BASE_URL}  device_id={DEVICE_ID}  CSV={UIDS_CSV}  page_size={PAGE_SIZE}  verifyTLS={VERIFY_TLS}")
     updated = unchanged = errors = 0
 
-    for uid in read_uids(CSV_PATH):
+    for uid in read_uids(UIDS_CSV):
         try:
             rule_id = find_rule_id_on_device_by_uid(DEVICE_ID, uid)
             rd = get_rule_doc(DEVICE_ID, rule_id)
