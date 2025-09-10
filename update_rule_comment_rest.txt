@@ -3,7 +3,7 @@ import json
 import time
 import warnings
 import xml.etree.ElementTree as ET
-from typing import Dict, Iterable, Optional
+from typing import Dict, Iterable, Optional, Tuple, List
 
 import requests
 from requests.auth import HTTPBasicAuth
@@ -11,12 +11,12 @@ from requests.exceptions import Timeout, ConnectionError, HTTPError
 from urllib3.exceptions import InsecureRequestWarning
 
 # ----------------- STAŁE KONFIGURACYJNE -----------------
-# 🔧 tu ustawiasz parametry działania skryptu
-DEVICE_ID  = "715"   # ID urządzenia
-PAGE_SIZE  = 500     # liczba reguł pobieranych na stronę
-UIDS_CSV   = "uids.csv"  # plik CSV z kolumną uid/UID
-SUFFIX     = "Approved by SOC (2025-09-10)"  # dopisywany tekst
-VERIFY_TLS = False   # czy weryfikować certyfikat TLS
+DEVICE_ID  = "715"                      # ID urządzenia
+PAGE_SIZE  = 500                        # ile reguł na stronę (Tufin zwykle akceptuje 500/1000)
+UIDS_CSV   = "uids.csv"                 # plik CSV z kolumną 'uid' lub 'UID'
+SUFFIX     = "Approved by SOC (2025-09-10)"   # dopinany w nowej linii
+VERIFY_TLS = False                      # weryfikacja certów TLS (ustaw True jeśli masz poprawny cert)
+DEBUG_SHOW_FIRST_PAGE = False           # włącz na True, by wydrukować nagłówek 1. strony
 
 # ----------------- KONFIG: tylko dane do logowania -----------------
 try:
@@ -62,54 +62,92 @@ def _req(method: str, url: str, **kwargs) -> requests.Response:
                 raise
             time.sleep(_backoff(attempt))
 
-# ----------------- DEVICE-SCOPED RULES (XML) -----------------
-def _xml_int(root: ET.Element, tag: str) -> Optional[int]:
-    node = root.find(f".//{{*}}{tag}")
-    if node is not None:
-        txt = (node.text or "").strip()
-        try:
-            return int(float(txt))
-        except Exception:
-            return None
+# ----------------- XML UTILS -----------------
+def _local(tag: str) -> str:
+    """Zwraca lokalną nazwę tagu bez namespace'u: '{ns}name' -> 'name'."""
+    return tag.split('}', 1)[-1] if '}' in tag else tag
+
+def _xml_int(root: ET.Element, tag_local: str) -> Optional[int]:
+    # Szukamy elementu o lokalnej nazwie (ignorujemy namespace)
+    for node in root.iter():
+        if _local(node.tag) == tag_local:
+            txt = (node.text or "").strip()
+            try:
+                return int(float(txt))
+            except Exception:
+                return None
     return None
 
-def iter_device_rules_xml(device_id: str, page_size: int) -> Iterable[Dict]:
+def _findall_rules(root: ET.Element) -> List[ET.Element]:
+    """Zwraca listę elementów <rule> niezależnie od namespace'u."""
+    return [el for el in root.iter() if _local(el.tag) == "rule"]
+
+def _findtext_local(elem: ET.Element, child_local: str) -> Optional[str]:
+    for node in elem:
+        if _local(node.tag) == child_local:
+            return (node.text or "").strip()
+    return None
+
+# ----------------- DEVICE-SCOPED RULES (XML) -----------------
+def fetch_rules_page_xml(device_id: str, start: int, count: int) -> Tuple[List[Dict], Optional[int]]:
     """
-    Iteruje po stronach XML:
+    Pobiera jedną stronę reguł w XML:
       GET /securetrack/api/devices/{device_id}/rules?start=&count=
-    Zwraca dict-y z 'id' i 'uid'.
+    Zwraca: (lista_dictów, total_lub_None)
+      gdzie każdy dict ma co najmniej 'id' i 'uid'.
     """
-    start = 0
-    while True:
-        url = f"{REST_BASE}/devices/{device_id}/rules"
-        r = _req("GET", url, params={"start": start, "count": page_size}, auth=AUTH)
-        r.raise_for_status()
-        root = ET.fromstring(r.text)
+    url = f"{REST_BASE}/devices/{device_id}/rules"   # bez .json => XML
+    r = _req("GET", url, params={"start": start, "count": count}, auth=AUTH)
+    r.raise_for_status()
+    root = ET.fromstring(r.text)
 
-        rules_xml = root.findall(".//{*}rule")
-        for node in rules_xml:
-            rid = (node.findtext("{*}id") or "").strip()
-            uid = (node.findtext("{*}uid") or "").strip()
-            yield {"id": rid, "uid": uid}
+    if DEBUG_SHOW_FIRST_PAGE and start == 0:
+        # pokaż nagłówkowe pola count/total + pierwszy rule (dla weryfikacji)
+        count_val = _xml_int(root, "count")
+        total_val = _xml_int(root, "total")
+        print(f"[debug] first page header: count={count_val} total={total_val}")
+        rules0 = _findall_rules(root)
+        if rules0:
+            rid0 = _findtext_local(rules0[0], "id")
+            uid0 = _findtext_local(rules0[0], "uid")
+            print(f"[debug] first rule sample: id={rid0} uid={uid0}")
 
-        total = _xml_int(root, "total")
-        start += page_size
-        if total is not None and start >= total:
-            break
-        if total is None and len(rules_xml) < page_size:
-            break
+    rules_xml = _findall_rules(root)
+    items = []
+    for node in rules_xml:
+        rid = _findtext_local(node, "id") or ""
+        uid = _findtext_local(node, "uid") or ""
+        items.append({"id": rid.strip(), "uid": uid.strip()})
+
+    total = _xml_int(root, "total")  # może być None
+    return items, total
 
 def find_rule_id_on_device_by_uid(device_id: str, uid_exact: str) -> str:
-    target = (uid_exact or "").strip()  # UID z CSV = UID w XML (z klamrami)
-    for rule in iter_device_rules_xml(device_id, PAGE_SIZE):
-        if (rule.get("uid") or "").strip() == target:
-            rid = (rule.get("id") or "").strip()
-            if not rid:
-                raise RuntimeError(f"Znaleziono UID={uid_exact}, ale brak <id> w XML")
-            return rid
+    """
+    Szuka rule_id po UID (1:1 z klamrami) iterując po wszystkich stronach.
+    """
+    target = (uid_exact or "").strip()  # NIE usuwamy klamer
+    start = 0
+    while True:
+        rules, total = fetch_rules_page_xml(device_id, start, PAGE_SIZE)
+        if not rules:
+            break
+        for r in rules:
+            if (r.get("uid") or "").strip() == target:
+                rid = (r.get("id") or "").strip()
+                if not rid:
+                    raise RuntimeError(f"Znaleziono UID={uid_exact}, ale brak <id> w XML")
+                return rid
+        start += PAGE_SIZE
+        # warunek końca z total
+        if total is not None and start >= total:
+            break
+        # fallback: ostatnia strona krótsza niż PAGE_SIZE
+        if total is None and len(rules) < PAGE_SIZE:
+            break
     raise RuntimeError(f"Na urządzeniu {device_id} nie znaleziono reguły z UID={uid_exact}")
 
-# ----------------- RULE DOCUMENTATION -----------------
+# ----------------- RULE DOCUMENTATION (JSON) -----------------
 def get_rule_doc(device_id: str, rule_id: str) -> Dict:
     url = f"{REST_BASE}/devices/{device_id}/rules/{rule_id}/documentation.json"
     r = _req("GET", url, auth=AUTH)
@@ -126,10 +164,13 @@ def put_comment_only(device_id: str, rule_id: str, new_comment: str) -> int:
     if r.status_code == 404:
         r = _req("PUT", url[:-5], json=body, auth=AUTH)
     r.raise_for_status()
-    return r.status_code
+    return r.status_code  # zwykle 204
 
 # ----------------- TEXT APPEND -----------------
 def append_suffix_json_nl(current: str, suffix: str) -> str:
+    """
+    Dopina suffix w NOWEJ LINII ('\n' – JSON newline), bez duplikacji.
+    """
     current = current or ""
     trimmed = current.rstrip("\r\n")
     if trimmed.endswith(suffix):
@@ -141,40 +182,63 @@ def append_suffix_json_nl(current: str, suffix: str) -> str:
     return current + "\n" + suffix
 
 # ----------------- CSV -----------------
-def read_uids(csv_file: str):
+def read_uids(csv_file: str) -> List[str]:
     with open(csv_file, 'r', encoding='utf-8-sig', newline='') as f:
         rdr = csv.DictReader(f)
         col = 'uid' if 'uid' in rdr.fieldnames else ('UID' if 'UID' in rdr.fieldnames else None)
         if not col:
             raise SystemExit(f"CSV musi mieć kolumnę 'uid'/'UID'. Nagłówki: {rdr.fieldnames}")
+        uids = []
         for row in rdr:
             v = (row.get(col) or "").strip()
             if v and v.lower() not in ("nan", "none"):
-                yield v
+                uids.append(v)
+    return uids
+
+# ----------------- PROGRESS BAR -----------------
+def show_progress(done: int, total: int):
+    width = 30
+    filled = int(width * done / max(total, 1))
+    bar = "#" * filled + "-" * (width - filled)
+    print(f"\r[{bar}] {done}/{total}", end="", flush=True)
 
 # ----------------- MAIN -----------------
 def main():
+    uids = read_uids(UIDS_CSV)
+    total_uids = len(uids)
     print(f"TOS={BASE_URL}  device_id={DEVICE_ID}  CSV={UIDS_CSV}  page_size={PAGE_SIZE}  verifyTLS={VERIFY_TLS}")
-    updated = unchanged = errors = 0
+    print(f"UIDs do przetworzenia: {total_uids}")
+    if DEBUG_SHOW_FIRST_PAGE:
+        print("[debug] podgląd pierwszej strony listy reguł włączony (patrz log)")
 
-    for uid in read_uids(UIDS_CSV):
+    updated = unchanged = errors = 0
+    done = 0
+    show_progress(done, total_uids)
+
+    for uid in uids:
         try:
             rule_id = find_rule_id_on_device_by_uid(DEVICE_ID, uid)
             rd = get_rule_doc(DEVICE_ID, rule_id)
             before = rd.get("comment") or ""
             after  = append_suffix_json_nl(before, SUFFIX)
             if after == before:
-                print(f"{uid}: no_change")
                 unchanged += 1
-                continue
-            code = put_comment_only(DEVICE_ID, rule_id, after)
-            print(f"{uid}: updated ({code})")
-            updated += 1
+                msg = "no_change"
+            else:
+                put_comment_only(DEVICE_ID, rule_id, after)
+                updated += 1
+                msg = "updated"
+            # (opcjonalnie) print szczegółu:
+            # print(f"\n{uid}: {msg}")
         except Exception as e:
-            print(f"{uid}: ERROR - {e}")
             errors += 1
+            # print błędu w osobnej linii, by nie psuć progress bara
+            print(f"\n{uid}: ERROR - {e}")
+        finally:
+            done += 1
+            show_progress(done, total_uids)
 
-    print(f"SUMMARY: updated={updated}, no_change={unchanged}, errors={errors}")
+    print("\nSUMMARY: updated={}, no_change={}, errors={}".format(updated, unchanged, errors))
 
 if __name__ == "__main__":
     main()
