@@ -173,4 +173,58 @@ def put_comment_only(device_id: str, rule_id: str, new_comment: str) -> int:
     if r.status_code == 404:
         r = _req("PUT", url[:-5], json=body, auth=AUTH)
     r.raise_for_status()
-    return r.status_code  # zwykl_
+    return r.status_code  # zwykle 204
+
+# ----------------- TEXT APPEND -----------------
+def append_suffix_json_nl(current: str, suffix: str) -> str:
+    """
+    Dokleja suffix w nowej linii używając '\n' (JSON newline), bez duplikacji.
+    """
+    current = current or ""
+    trimmed = current.rstrip("\r\n")
+    if trimmed.endswith(suffix):
+        return current
+    if not trimmed:
+        return suffix
+    if current.endswith("\n") or current.endswith("\r\n"):
+        return current + suffix
+    return current + "\n" + suffix
+
+# ----------------- CSV -----------------
+def read_uids(csv_file: str):
+    with open(csv_file, 'r', encoding='utf-8-sig', newline='') as f:
+        rdr = csv.DictReader(f)
+        col = 'uid' if 'uid' in rdr.fieldnames else ('UID' if 'UID' in rdr.fieldnames else None)
+        if not col:
+            raise SystemExit(f"CSV musi mieć kolumnę 'uid'/'UID'. Nagłówki: {rdr.fieldnames}")
+        for row in rdr:
+            v = (row.get(col) or "").strip()
+            if v and v.lower() not in ("nan", "none"):
+                yield v
+
+# ----------------- MAIN -----------------
+def main():
+    print(f"TOS={BASE_URL}  device_id={DEVICE_ID}  CSV={CSV_PATH}  page_size={PAGE_SIZE}  verifyTLS={VERIFY_TLS}")
+    updated = unchanged = errors = 0
+
+    for uid in read_uids(CSV_PATH):
+        try:
+            rule_id = find_rule_id_on_device_by_uid(DEVICE_ID, uid)
+            rd = get_rule_doc(DEVICE_ID, rule_id)
+            before = rd.get("comment") or ""
+            after  = append_suffix_json_nl(before, SUFFIX)
+            if after == before:
+                print(f"{uid}: no_change")
+                unchanged += 1
+                continue
+            code = put_comment_only(DEVICE_ID, rule_id, after)
+            print(f"{uid}: updated ({code})")
+            updated += 1
+        except Exception as e:
+            print(f"{uid}: ERROR - {e}")
+            errors += 1
+
+    print(f"SUMMARY: updated={updated}, no_change={unchanged}, errors={errors}")
+
+if __name__ == "__main__":
+    main()
