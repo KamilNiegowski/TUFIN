@@ -2,89 +2,104 @@ import csv
 import json
 import time
 import warnings
+from typing import Dict, List
+
 import requests
 from requests.auth import HTTPBasicAuth
 from requests.exceptions import Timeout, ConnectionError, HTTPError
 from urllib3.exceptions import InsecureRequestWarning
 
-# ----------------- STAŁE KONFIGURACYJNE -----------------
+# ---------- STAŁE (ustaw tutaj) ----------
 DEVICE_ID  = "715"                      # ID urządzenia
-UIDS_CSV   = "uids.csv"                 # plik CSV z kolumną 'uid' lub 'UID'
-SUFFIX     = "Approved by SOC (2025-09-10)"   # dopinany w nowej linii
+UIDS_CSV   = "uids.csv"                 # plik CSV z kolumną 'uid' lub 'UID' (UID z klamrami)
+SUFFIX     = "Approved by SOC (2025-09-10)"  # dopinany tekst
 VERIFY_TLS = False                      # weryfikacja certów TLS
 
-# ----------------- KONFIG: tylko dane do logowania -----------------
-try:
-    with open('config.json', 'r', encoding='utf-8') as f:
-        cfg = json.load(f)
-except FileNotFoundError:
-    print("Plik konfiguracyjny 'config.json' nie został odnaleziony.")
-    raise SystemExit(1)
-except json.JSONDecodeError as e:
-    print(f"Błąd parsowania config.json: {e}")
-    raise SystemExit(1)
-
-try:
-    USERNAME = cfg['tufin']['username']
-    PASSWORD = cfg['tufin']['password']
-    BASE_URL = cfg['tufin']['secure_track_test'].rstrip('/')
-except KeyError as e:
-    print(f"Brak wymaganego klucza w config.json: {e}")
-    raise SystemExit(1)
+# ---------- KONFIG: tylko logowanie ----------
+with open('config.json', 'r', encoding='utf-8') as f:
+    cfg = json.load(f)
+USERNAME = cfg['tufin']['username']
+PASSWORD = cfg['tufin']['password']
+BASE_URL = cfg['tufin']['secure_track_test'].rstrip('/')
 
 REST_BASE = f"{BASE_URL}/securetrack/api"
 AUTH = HTTPBasicAuth(USERNAME, PASSWORD)
+HEADERS_JSON = {"Accept": "application/json", "Content-Type": "application/json"}
 
-# ----------------- SESSION -----------------
 session = requests.Session()
 session.verify = VERIFY_TLS
 if not VERIFY_TLS:
     warnings.simplefilter('ignore', InsecureRequestWarning)
 
-# ----------------- RETRY -----------------
-def _backoff(attempt: int) -> float:
-    return 1.5 * (2 ** attempt) + 0.1 * attempt
+# ---------- retry helper ----------
+def _backoff(a: int) -> float:
+    return 1.5 * (2 ** a) + 0.1 * a
 
 def _req(method: str, url: str, **kwargs) -> requests.Response:
-    for attempt in range(5):
+    for a in range(5):
         try:
             r = session.request(method, url, timeout=90, **kwargs)
             if r.status_code in (429, 502, 503, 504):
-                raise HTTPError(f"transient status {r.status_code}", response=r)
+                raise HTTPError(f"transient {r.status_code}", response=r)
             return r
         except (Timeout, ConnectionError, HTTPError):
-            if attempt == 4:
+            if a == 4:
                 raise
-            time.sleep(_backoff(attempt))
+            time.sleep(_backoff(a))
 
-# ----------------- RULE SEARCH -----------------
-def find_rule_id_by_uid(device_id: str, uid_with_braces: str) -> str:
+# ---------- CSV ----------
+def read_uids(csv_file: str) -> List[str]:
+    with open(csv_file, 'r', encoding='utf-8-sig', newline='') as f:
+        rdr = csv.DictReader(f)
+        col = 'uid' if 'uid' in rdr.fieldnames else ('UID' if 'UID' in rdr.fieldnames else None)
+        if not col:
+            raise SystemExit(f"CSV musi mieć kolumnę 'uid'/'UID'. Nagłówki: {rdr.fieldnames}")
+        out = []
+        for row in rdr:
+            v = (row.get(col) or "").strip()
+            if v and v.lower() not in ("nan", "none"):
+                out.append(v)
+        return out
+
+# ---------- rule_search (JSON-only) ----------
+def find_rule_id_by_uid_json(device_id: str, uid_with_braces: str) -> str:
     """
-    Szuka rule_id używając rule_search:
-      GET /rule_search/{device_id}?search_text=uid:<uid_without_braces>
+    GET /rule_search/{device_id}.json?search_text=uid:<uid_without_braces>
+    Odpowiedź wg Twojego zrzutu: {"rules":{"count":..,"total":..,"rule":[{...}]}}
     """
-    uid_no_braces = uid_with_braces.strip().strip("{}")  # usuwamy {}
-    url = f"{REST_BASE}/rule_search/{device_id}"
-    r = _req("GET", url, params={"search_text": f"uid:{uid_no_braces}"}, auth=AUTH)
+    uid_no_braces = uid_with_braces.strip().strip("{}")
+    url = f"{REST_BASE}/rule_search/{device_id}.json"
+    r = _req("GET", url, params={"search_text": f"uid:{uid_no_braces}"},
+             auth=AUTH, headers={"Accept": "application/json"})
     r.raise_for_status()
+
+    if "json" not in r.headers.get("Content-Type", "").lower():
+        raise RuntimeError(f"rule_search nie zwrócił JSON (Content-Type={r.headers.get('Content-Type')}).")
+
     data = r.json()
-    rules = data.get("rules") or data.get("values") or data
-    if isinstance(rules, dict):
-        rules = [rules]
-    if not rules:
-        raise RuntimeError(f"Brak wyników dla UID={uid_with_braces}")
-    rule = rules[0]
-    rid = str(rule.get("id") or rule.get("rule_id") or "").strip()
+    # spodziewamy się obiektu 'rules' z listą w 'rule'
+    rules_obj = data.get("rules")
+    if not isinstance(rules_obj, dict):
+        raise RuntimeError(f"Nieoczekiwana struktura: brak obiektu 'rules' w JSON ({list(data.keys())}).")
+
+    lst = rules_obj.get("rule")
+    if isinstance(lst, dict):
+        lst = [lst]
+    if not isinstance(lst, list) or not lst:
+        raise RuntimeError("Brak elementów w rules.rule (pusty wynik).")
+
+    rec = lst[0]
+    rid = str(rec.get("id") or rec.get("rule_id") or "").strip()
     if not rid:
-        raise RuntimeError(f"Nie udało się ustalić rule_id dla UID={uid_with_braces}")
+        raise RuntimeError(f"Brak pola id/rule_id w rekordzie: {rec}")
     return rid
 
-# ----------------- RULE DOCUMENTATION -----------------
-def get_rule_doc(device_id: str, rule_id: str) -> dict:
+# ---------- documentation (JSON) ----------
+def get_rule_doc(device_id: str, rule_id: str) -> Dict:
     url = f"{REST_BASE}/devices/{device_id}/rules/{rule_id}/documentation.json"
-    r = _req("GET", url, auth=AUTH)
+    r = _req("GET", url, auth=AUTH, headers=HEADERS_JSON)
     if r.status_code == 404:
-        r = _req("GET", url[:-5], auth=AUTH)
+        r = _req("GET", url[:-5], auth=AUTH, headers={"Accept": "application/json"})
     r.raise_for_status()
     data = r.json()
     return data.get("rule_documentation") if isinstance(data, dict) and "rule_documentation" in data else data
@@ -92,13 +107,13 @@ def get_rule_doc(device_id: str, rule_id: str) -> dict:
 def put_comment_only(device_id: str, rule_id: str, new_comment: str) -> int:
     url = f"{REST_BASE}/devices/{device_id}/rules/{rule_id}/documentation.json"
     body = {"rule_documentation": {"comment": new_comment}}
-    r = _req("PUT", url, json=body, auth=AUTH)
+    r = _req("PUT", url, json=body, auth=AUTH, headers=HEADERS_JSON)
     if r.status_code == 404:
-        r = _req("PUT", url[:-5], json=body, auth=AUTH)
+        r = _req("PUT", url[:-5], json=body, auth=AUTH, headers=HEADERS_JSON)
     r.raise_for_status()
     return r.status_code
 
-# ----------------- TEXT APPEND -----------------
+# ---------- append helper ----------
 def append_suffix_json_nl(current: str, suffix: str) -> str:
     current = current or ""
     trimmed = current.rstrip("\r\n")
@@ -110,41 +125,42 @@ def append_suffix_json_nl(current: str, suffix: str) -> str:
         return current + suffix
     return current + "\n" + suffix
 
-# ----------------- CSV -----------------
-def read_uids(csv_file: str):
-    with open(csv_file, 'r', encoding='utf-8-sig', newline='') as f:
-        rdr = csv.DictReader(f)
-        col = 'uid' if 'uid' in rdr.fieldnames else ('UID' if 'UID' in rdr.fieldnames else None)
-        if not col:
-            raise SystemExit(f"CSV musi mieć kolumnę 'uid'/'UID'. Nagłówki: {rdr.fieldnames}")
-        for row in rdr:
-            v = (row.get(col) or "").strip()
-            if v and v.lower() not in ("nan", "none"):
-                yield v
+# ---------- progress ----------
+def show_progress(done: int, total: int):
+    width = 30
+    filled = int(width * done / max(total, 1))
+    bar = "#" * filled + "-" * (width - filled)
+    print(f"\r[{bar}] {done}/{total}", end="", flush=True)
 
-# ----------------- MAIN -----------------
+# ---------- MAIN ----------
 def main():
+    uids = read_uids(UIDS_CSV)
+    total = len(uids)
     print(f"TOS={BASE_URL}  device_id={DEVICE_ID}  CSV={UIDS_CSV}  verifyTLS={VERIFY_TLS}")
+    print(f"UIDs: {total}")
     updated = unchanged = errors = 0
+    done = 0
+    show_progress(done, total)
 
-    for uid in read_uids(UIDS_CSV):
+    for uid in uids:
         try:
-            rule_id = find_rule_id_by_uid(DEVICE_ID, uid)
-            rd = get_rule_doc(DEVICE_ID, rule_id)
-            before = rd.get("comment") or ""
+            rule_id = find_rule_id_by_uid_json(DEVICE_ID, uid)   # ← JSON rule_search
+            doc = get_rule_doc(DEVICE_ID, rule_id)
+            before = doc.get("comment") or ""
             after  = append_suffix_json_nl(before, SUFFIX)
             if after == before:
-                print(f"{uid}: no_change")
                 unchanged += 1
-                continue
-            put_comment_only(DEVICE_ID, rule_id, after)
-            print(f"{uid}: updated")
-            updated += 1
+            else:
+                put_comment_only(DEVICE_ID, rule_id, after)
+                updated += 1
         except Exception as e:
-            print(f"{uid}: ERROR - {e}")
             errors += 1
+            print(f"\n{uid}: ERROR - {e}")
+        finally:
+            done += 1
+            show_progress(done, total)
 
-    print(f"SUMMARY: updated={updated}, no_change={unchanged}, errors={errors}")
+    print(f"\nSUMMARY: updated={updated}, no_change={unchanged}, errors={errors}")
 
 if __name__ == "__main__":
     main()
