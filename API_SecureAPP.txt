@@ -1,0 +1,618 @@
+import json
+import requests
+import xml.etree.ElementTree as ET
+import urllib3
+import openpyxl
+import sys
+from ipaddress import IPv4Network
+
+# Można ustawić tufin.verify_tls w config.json na true lub ścieżkę do CA.
+# False zachowuje zgodność z dotychczasową konfiguracją środowiska.
+VERIFY_TLS = False
+REQUEST_TIMEOUT = (10, 90)
+processing_objects = set()
+processing_services = set()
+
+# GLOBALNE ZMIENNE DLA OBIEKTÓW SIECIOWYCH (servers)
+servers_added_id = 3
+server_id_by_obj = {}
+# Lokalny cache rekordów dodanych do arkusza
+server_details_to_id = {}
+
+# GLOBALNY CACHE zewnętrznych obiektów pobranych z API
+external_servers = {}  # Klucze: znormalizowane wartości (details lub name), wartość: ext_id
+
+# GLOBALNE ZMIENNE DLA USŁUG (services)
+services_added_id = 16430
+service_id_by_obj = {}
+
+# GLOBALNE ZMIENNE DLA POŁĄCZEŃ (connections)
+connections_id_counter = 1
+
+# Globalne zmienne dotyczące arkuszy Excel
+servers_sheet = None
+services_sheet = None
+connections_sheet = None
+current_row = 2            # arkusz "servers" – wiersze od 2
+current_row_services = 257 # arkusz "services" – nowe rekordy od wiersza 257
+current_row_connections = 2# arkusz "connections" – nagłówki w wierszu 1
+
+# ------------------------------------------------------------------------------
+# Funkcja normalizująca – usuwa białe znaki i zmienia tekst na małe litery
+def normalize_key(key):
+    return str(key).strip().lower() if key is not None else ""
+
+
+def get_xml(url, username, password):
+    resp = requests.get(
+        url, auth=(username, password), verify=VERIFY_TLS,
+        timeout=REQUEST_TIMEOUT, headers={"Accept": "application/xml"},
+    )
+    resp.raise_for_status()
+    root = ET.fromstring(resp.content)
+    # Ujednolicamy dokumenty z domyślną przestrzenią nazw XML i bez niej.
+    for elem in root.iter():
+        elem.tag = elem.tag.rsplit('}', 1)[-1]
+    return root
+
+
+def find_entity(root, tag):
+    return root if root.tag == tag else root.find(f'.//{tag}')
+
+# ------------------------------------------------------------------------------
+# Funkcja przeliczająca maskę sieciową na prefix (np. 255.255.255.0 -> "24")
+def netmask_to_prefix(netmask):
+    netmask = str(netmask).strip()
+    try:
+        network = IPv4Network(f"0.0.0.0/{netmask}")
+    except ValueError:
+        return None
+    # ipaddress dopuszcza także maski odwrotne; tutaj wymagamy maski sieciowej.
+    if '.' in netmask and str(network.netmask) != netmask:
+        return None
+    return str(network.prefixlen)
+
+# ------------------------------------------------------------------------------
+# Funkcja pomocnicza: sprawdza, czy rekord już istnieje lokalnie (duplicate check)
+def get_existing_server_id(dup_value, name):
+    if dup_value:
+        return server_details_to_id.get(("details", normalize_key(dup_value)))
+    if name:
+        return server_details_to_id.get(("name", normalize_key(name)))
+    return None
+
+# ------------------------------------------------------------------------------
+# Funkcja ładująca zewnętrzne obiekty z API do pamięci (cache)
+def load_external_servers(secureapp_cmdb_url, secureapp_nat_url, username, password):
+    global external_servers
+    def process_source(url):
+        servers = {}
+        root = get_xml(url, username, password)
+        network_objects = find_entity(root, "network_objects")
+        if network_objects is None:
+            raise ValueError(f"Brak network_objects w odpowiedzi z {url}")
+        for net_obj in network_objects.findall("network_object"):
+            ext_id = net_obj.findtext("id", default="").strip()
+            key = net_obj.findtext("name", default="").strip()
+            if not ext_id:
+                raise ValueError(f"Brak ID zewnętrznego obiektu: {key!r}")
+            obj_type = normalize_key(net_obj.findtext("type"))
+            if obj_type in {"host", "subnet", "range"}:
+                details, _ = resolve_network_object_address(net_obj)
+            else:
+                details = net_obj.findtext("ip", default="").strip()
+            if details:
+                servers[("details", normalize_key(details))] = ext_id
+            if key:
+                servers[("name", normalize_key(key))] = ext_id
+        return servers
+
+    servers_cmdb = process_source(secureapp_cmdb_url)
+    servers_nat = process_source(secureapp_nat_url)
+    external_servers = {**servers_cmdb, **servers_nat}
+    print(f"Łącznie pobrano {len(external_servers)} kluczy zewnętrznych (cache) z API.")
+
+# ------------------------------------------------------------------------------
+# Funkcja pomocnicza do sprawdzania zewnętrznego cache
+def get_cached_external_id(details, name):
+    if details:
+        return external_servers.get(("details", normalize_key(details)))
+    if name:
+        return external_servers.get(("name", normalize_key(name)))
+    return None
+
+# ------------------------------------------------------------------------------
+# Funkcja sprawdzająca, czy reguła zawiera jedną z dozwolonych polityk
+def rule_has_valid_policy(rule_elem):
+    binding = rule_elem.find('binding')
+    if binding is None:
+        return False
+    policy = binding.find('policy')
+    if policy is None:
+        return False
+    policy_name_elem = policy.find('name')
+    if policy_name_elem is None or not policy_name_elem.text:
+        return False
+    policy_name = policy_name_elem.text.strip().lower()
+    allowed = {"sf-d-fw-prod-3par_policy", "sf-d-fw-prod-app_policy", "sf-d-fw-test-app_policy"}
+    return policy_name in allowed
+
+# ------------------------------------------------------------------------------
+# Funkcja przetwarzająca obiekty sieciowe
+# Dla podstawowych typów (host, subnet, range, group) wynik to adres (np. IP, subnet, zakres).
+# Dla obiektów nietypowych – sprawdzamy pole class_name; jeśli puste, zwracamy pusty ciąg.
+def resolve_network_object_address(net_obj_elem):
+    obtained_from_non_basic = False
+    name_elem = net_obj_elem.find('name')
+    if name_elem is not None and name_elem.text and name_elem.text.strip().lower() in ("any", "all"):
+        return ("ANY", False)
+    type_elem = net_obj_elem.find('type')
+    obj_type = type_elem.text.strip().lower() if (type_elem is not None and type_elem.text) else ""
+    result = ""
+    if obj_type == "host":
+        ip_elem = net_obj_elem.find('ip')
+        if ip_elem is not None and ip_elem.text:
+            result = ip_elem.text.strip()
+    elif obj_type == "subnet":
+        ip_elem = net_obj_elem.find('ip')
+        netmask_elem = net_obj_elem.find('netmask')
+        if ip_elem is not None and ip_elem.text and netmask_elem is not None and netmask_elem.text:
+            subnet_ip = ip_elem.text.strip()
+            netmask = netmask_elem.text.strip()
+            prefix = netmask_to_prefix(netmask)
+            if prefix is None:
+                raise ValueError(f"Nieprawidłowa maska podsieci: {netmask!r}")
+            result = f"{subnet_ip}/{prefix}"
+    elif obj_type == "range":
+        first_ip_elem = net_obj_elem.find('first_ip')
+        last_ip_elem = net_obj_elem.find('last_ip')
+        if first_ip_elem is not None and first_ip_elem.text and last_ip_elem is not None and last_ip_elem.text:
+            result = f"{first_ip_elem.text.strip()}-{last_ip_elem.text.strip()}"
+    # Dla nietypowych obiektów – jeżeli obj_type nie należy do podstawowych, sprawdzamy class_name.
+    if obj_type not in {"host", "subnet", "range", "group"}:
+        class_name_elem = net_obj_elem.find('class_name')
+        if class_name_elem is not None and class_name_elem.text and class_name_elem.text.strip():
+            result = class_name_elem.text.strip()
+        else:
+            result = ""
+        obtained_from_non_basic = True
+    return (result, obtained_from_non_basic)
+
+# ------------------------------------------------------------------------------
+# Funkcja pobierająca obiekt sieciowy na podstawie ID
+def get_network_object_by_id(obj_id, securetrack_base, username, password):
+    url = f"{securetrack_base.rstrip('/')}/network_objects/{obj_id}"
+    net_obj = find_entity(get_xml(url, username, password), 'network_object')
+    if net_obj is None:
+        raise ValueError(f"Brak network_object w odpowiedzi dla ID {obj_id}")
+    return net_obj
+
+def write_record_to_sheet(record):
+    global current_row, servers_sheet, servers_added_id
+    record["id"] = servers_added_id
+    row_data = [
+        record.get("id"),
+        record.get("name"),
+        record.get("details"),
+        record.get("comment"),
+        record.get("member id"),
+        record.get("application name")
+    ]
+    for col_index, value in enumerate(row_data, start=1):
+        servers_sheet.cell(row=current_row, column=col_index, value=value)
+    current_row += 1
+    servers_added_id += 1
+
+# ------------------------------------------------------------------------------
+# Funkcje związane z przetwarzaniem usług
+def get_service_by_id(service_id, securetrack_base, username, password):
+    url = f"{securetrack_base.rstrip('/')}/services/{service_id}"
+    service_elem = find_entity(get_xml(url, username, password), 'service')
+    if service_elem is None:
+        raise ValueError(f"Brak service w odpowiedzi dla ID {service_id}")
+    return service_elem
+
+def resolve_service_details(service_elem):
+    type_elem = service_elem.find('type')
+    if type_elem is None or not type_elem.text:
+        return ("", "unknown", None)
+    service_type = type_elem.text.strip().lower()
+    name_elem = service_elem.find('name')
+    service_name = name_elem.text.strip() if (name_elem is not None and name_elem.text) else "unknown"
+    if service_type in ("udp_service", "tcp_service"):
+        protocol = "udp" if service_type == "udp_service" else "tcp"
+        min_elem = service_elem.find('min')
+        max_elem = service_elem.find('max')
+        if min_elem is not None and min_elem.text and max_elem is not None and max_elem.text:
+            min_port = min_elem.text.strip()
+            max_port = max_elem.text.strip()
+            if not (min_port.isdecimal() and max_port.isdecimal()
+                    and 0 <= int(min_port) <= int(max_port) <= 65535):
+                raise ValueError(f"Nieprawidłowy zakres portów usługi {service_name!r}: {min_port}-{max_port}")
+            min_port, max_port = str(int(min_port)), str(int(max_port))
+            details = f"{protocol}:{min_port}" if min_port == max_port else f"{protocol}:{min_port}-{max_port}"
+        else:
+            details = ""
+        return (details, service_name, service_type)
+    elif service_type == "group":
+        return ("group", service_name, service_type)
+    else:
+        return ("", service_name, service_type)
+
+def find_duplicate_in_services_sheet(unique_key, column=None):
+    if not normalize_key(unique_key):
+        return None
+    for row in services_sheet.iter_rows(min_row=2, max_col=5, values_only=True):
+        if row[0] is None or normalize_key(row[2]) == "group":
+            continue
+        for index in ((column,) if column is not None else (1, 2)):
+            if normalize_key(row[index]) == normalize_key(unique_key):
+                return row[0]
+    return None
+
+def write_service_record(record):
+    global current_row_services, services_sheet, services_added_id
+    record["id"] = services_added_id
+    row_data = [
+        record.get("id"),
+        record.get("name"),
+        record.get("details"),
+        record.get("comment"),
+        record.get("member id")
+    ]
+    for col_index, value in enumerate(row_data, start=1):
+        services_sheet.cell(row=current_row_services, column=col_index, value=value)
+    current_row_services += 1
+    services_added_id += 1
+
+def process_service(service_id, securetrack_base, username, password):
+    service_id = str(service_id).strip()
+    if service_id in service_id_by_obj:
+        return service_id_by_obj[service_id]
+    if service_id in processing_services:
+        raise ValueError(f"Cykliczna grupa usług: ID {service_id}")
+    processing_services.add(service_id)
+    try:
+        assigned_id = _process_service(service_id, securetrack_base, username, password)
+        service_id_by_obj[service_id] = assigned_id
+        return assigned_id
+    finally:
+        processing_services.remove(service_id)
+
+
+def _process_service(service_id, securetrack_base, username, password):
+    service_elem = get_service_by_id(service_id, securetrack_base, username, password)
+    if service_elem is None:
+        raise ValueError(f"Nie znaleziono usługi o ID {service_id}")
+    details_value, service_name, service_type = resolve_service_details(service_elem)
+    # Słowo 'group' nie identyfikuje grupy. Dwa różne składy muszą zachować osobne ID.
+    if service_type != "group":
+        if details_value:
+            duplicate = find_duplicate_in_services_sheet(details_value, column=2)
+        elif service_type in {"udp_service", "tcp_service"}:
+            raise ValueError(f"Brak portów usługi {service_name!r} (ID {service_id})")
+        elif service_name != "unknown":
+            duplicate = find_duplicate_in_services_sheet(service_name, column=1)
+        else:
+            duplicate = None
+        if duplicate is not None:
+            return duplicate
+        if not details_value:
+            raise ValueError(
+                f"Nieobsługiwana usługa {service_name!r} (ID {service_id}, typ {service_type!r}); "
+                "brak jej definicji w szablonie services."
+            )
+
+    if service_type == "group":
+        member_ids = []
+        for member in service_elem.findall('member'):
+            member_id_elem = member.find('id')
+            if member_id_elem is None or not (member_id_elem.text or '').strip():
+                raise ValueError(f"Brak ID członka grupy usług {service_id}")
+            member_service_id = member_id_elem.text.strip()
+            member_assigned_id = process_service(member_service_id, securetrack_base, username, password)
+            if member_assigned_id is not None:
+                member_ids.append(str(member_assigned_id))
+        if not member_ids:
+            raise ValueError(f"Pusta grupa usług: ID {service_id}")
+        record = {
+            "name": service_name,
+            "details": "group",
+            "comment": "",
+            "member id": ";".join(dict.fromkeys(member_ids))
+        }
+        write_service_record(record)
+        service_id_by_obj[service_id] = record["id"]
+        return record["id"]
+    else:
+        record = {
+            "name": service_name,
+            "details": details_value,
+            "comment": "",
+            "member id": ""
+        }
+        write_service_record(record)
+        service_id_by_obj[service_id] = record["id"]
+        return record["id"]
+
+# ------------------------------------------------------------------------------
+# Funkcja przetwarzająca obiekty sieciowe (w regułach)
+def process_object(obj_id, securetrack_base, username, password, secureapp_cmdb_url, secureapp_nat_url):
+    obj_id = str(obj_id).strip()
+    if obj_id in server_id_by_obj:
+        return server_id_by_obj[obj_id]
+    if obj_id in processing_objects:
+        raise ValueError(f"Cykliczna grupa obiektów sieciowych: ID {obj_id}")
+    processing_objects.add(obj_id)
+    try:
+        assigned_id = _process_object(obj_id, securetrack_base, username, password, secureapp_cmdb_url, secureapp_nat_url)
+        server_id_by_obj[obj_id] = assigned_id
+        return assigned_id
+    finally:
+        processing_objects.remove(obj_id)
+
+
+def _process_object(obj_id, securetrack_base, username, password, secureapp_cmdb_url, secureapp_nat_url):
+    net_obj = get_network_object_by_id(obj_id, securetrack_base, username, password)
+    if net_obj is None:
+        raise ValueError(f"Nie znaleziono obiektu sieciowego o ID {obj_id}")
+
+    type_elem = net_obj.find('type')
+    obj_type = type_elem.text.strip().lower() if type_elem is not None and type_elem.text else ""
+
+    # Pomijamy obiekty nietypowe (z wyjątkiem 'group')
+    is_any = normalize_key(net_obj.findtext('name')) in {"any", "all"}
+    if obj_type not in {"host", "subnet", "range", "group"} and not is_any:
+        print(f"[INFO] Pomijam obiekt ID {obj_id}, typ {obj_type!r}.")
+        return "SKIP_OBJECT"
+
+    details_value, _ = resolve_network_object_address(net_obj)
+    if details_value is None:
+        details_value = ""
+    name_elem = net_obj.find('name')
+    obj_name = name_elem.text.strip() if (name_elem is not None and name_elem.text) else "unknown"
+
+    # Duplicate check
+    duplicate_value = details_value
+    if not details_value and obj_type != "group":
+        raise ValueError(f"Brak adresu obiektu {obj_name!r} (ID {obj_id})")
+    existing = get_existing_server_id(duplicate_value, obj_name) if obj_type != "group" else None
+    if existing is not None:
+        return existing
+
+    ext_id = get_cached_external_id(duplicate_value, obj_name)
+    if ext_id:
+        return ext_id
+
+    if obj_type == "group":
+        member_ids = []
+        for member in net_obj.findall('member'):
+            member_id_elem = member.find('id')
+            if member_id_elem is None or not (member_id_elem.text or '').strip():
+                raise ValueError(f"Brak ID członka grupy obiektów {obj_id}")
+            member_obj_id = member_id_elem.text.strip()
+            member_assigned_id = process_object(member_obj_id, securetrack_base, username, password, secureapp_cmdb_url, secureapp_nat_url)
+            if member_assigned_id is not None and member_assigned_id != "SKIP_OBJECT":
+                member_ids.append(str(member_assigned_id))
+        if not member_ids:
+            print(f"[INFO] Pomijam grupę ID {obj_id} bez obsługiwanych członków.")
+            return "SKIP_OBJECT"
+        record = {
+            "name": obj_name,
+            "details": "group",
+            "comment": "",
+            "member id": ";".join(dict.fromkeys(member_ids)),
+            "application name": "External companies"
+        }
+    else:
+        record = {
+            "name": obj_name,
+            "details": details_value,
+            "comment": "",
+            "member id": "",
+            "application name": "External companies"
+        }
+
+    write_record_to_sheet(record)
+    if duplicate_value:
+        server_details_to_id[("details", normalize_key(duplicate_value))] = record["id"]
+    if obj_name and obj_type != "group":
+        server_details_to_id[("name", normalize_key(obj_name))] = record["id"]
+    return record["id"]
+
+
+# ------------------------------------------------------------------------------
+# Funkcje przetwarzające reguły
+def process_rule_networks(rule_elem, securetrack_base, username, password, secureapp_cmdb_url, secureapp_nat_url, field):
+    ids = []
+    for net_elem in rule_elem.findall(field):
+        for id_elem in net_elem.findall('id'):
+            if id_elem is not None and id_elem.text:
+                obj_id = id_elem.text.strip()
+                res = process_object(obj_id, securetrack_base, username, password, secureapp_cmdb_url, secureapp_nat_url)
+                if res is not None and res != "SKIP_OBJECT":
+                    ids.append(str(res))
+
+    # Jeśli WSZYSTKIE obiekty zostały pominięte (np. identity_role itd.), zwracamy specjalny znacznik
+    if len(ids) == 0:
+        return "SKIP_RULE"
+
+    return ";".join(dict.fromkeys(ids))
+
+
+def process_rule_services(rule_elem, securetrack_base, username, password):
+    service_ids = []
+    for dst_service_elem in rule_elem.findall('dst_service'):
+        for id_elem in dst_service_elem.findall('id'):
+            if id_elem is not None and id_elem.text:
+                service_id = id_elem.text.strip()
+                res = process_service(service_id, securetrack_base, username, password)
+                if res is not None:
+                    service_ids.append(str(res))
+    if not service_ids:
+        raise ValueError("Reguła nie zawiera żadnej rozpoznanej usługi dst_service")
+    return ";".join(dict.fromkeys(service_ids))
+
+# ------------------------------------------------------------------------------
+# Funkcje przetwarzające połączenia (connections)
+def write_connection_record(record):
+    global current_row_connections, connections_sheet, connections_id_counter
+    row_data = [
+        record.get("id"),
+        record.get("name"),
+        record.get("comment"),
+        record.get("application name"),
+        record.get("sourceIDs"),
+        record.get("service IDs"),
+        record.get("destination IDs")
+    ]
+    for col_index, value in enumerate(row_data, start=1):
+        connections_sheet.cell(row=current_row_connections, column=col_index, value=value)
+    current_row_connections += 1
+    connections_id_counter += 1
+
+def process_connection(rule_elem, securetrack_base, username, password, secureapp_cmdb_url, secureapp_nat_url):
+    global connections_id_counter
+    name_elem = rule_elem.find('name')
+    conn_name = name_elem.text.strip() if (name_elem is not None and name_elem.text) else ""
+    uid_elem = rule_elem.find('uid')
+    app_name = uid_elem.text.strip() if (uid_elem is not None and uid_elem.text) else ""
+
+    src_ids = process_rule_networks(rule_elem, securetrack_base, username, password, secureapp_cmdb_url, secureapp_nat_url, "src_network")
+    dst_ids = process_rule_networks(rule_elem, securetrack_base, username, password, secureapp_cmdb_url, secureapp_nat_url, "dst_network")
+
+    # Jeśli jedno ze źródeł lub celów jest całkowicie pominięte (same nietypowe obiekty)
+    if src_ids == "SKIP_RULE" or dst_ids == "SKIP_RULE":
+        print(f"[INFO] Pomijam połączenie '{conn_name}' – tylko nietypowe obiekty w source lub destination.")
+        return
+
+    svc_ids = process_rule_services(rule_elem, securetrack_base, username, password)
+
+    record = {
+        "id": connections_id_counter,
+        "name": conn_name,
+        "comment": "",
+        "application name": app_name,
+        "sourceIDs": src_ids,
+        "service IDs": svc_ids,
+        "destination IDs": dst_ids
+    }
+    write_connection_record(record)
+
+
+# ------------------------------------------------------------------------------
+# Inicjalizacja na podstawie zawartości szablonu, bez nadpisywania jego rekordów.
+def sheet_position(sheet, minimum_id):
+    next_row = 2
+    next_id = minimum_id
+    seen_ids = set()
+    for row in sheet.iter_rows(min_row=2):
+        if not any(cell.value is not None for cell in row):
+            continue
+        next_row = row[0].row + 1
+        raw_id = row[0].value
+        key = normalize_key(raw_id)
+        if not key:
+            raise ValueError(f"Brak ID w arkuszu {sheet.title}, wiersz {row[0].row}")
+        if key in seen_ids:
+            raise ValueError(f"Powtórzone ID {raw_id!r} w arkuszu {sheet.title}")
+        seen_ids.add(key)
+        if key.isdecimal():
+            next_id = max(next_id, int(key) + 1)
+    return next_row, next_id
+
+
+def initialize_workbook(wb):
+    global servers_sheet, services_sheet, connections_sheet
+    global current_row, current_row_services, current_row_connections
+    global servers_added_id, services_added_id, connections_id_counter
+    servers_sheet = wb["servers"]
+    services_sheet = wb["services"]
+    connections_sheet = wb["connections"]
+    current_row, servers_added_id = sheet_position(servers_sheet, 3)
+    current_row_services, services_added_id = sheet_position(services_sheet, 16430)
+    current_row_connections, connections_id_counter = sheet_position(connections_sheet, 1)
+    server_id_by_obj.clear()
+    service_id_by_obj.clear()
+    server_details_to_id.clear()
+    external_servers.clear()
+    processing_objects.clear()
+    processing_services.clear()
+    for row in servers_sheet.iter_rows(min_row=2, max_col=6, values_only=True):
+        record_id, name, details = row[:3]
+        if record_id is None or normalize_key(details) == "group":
+            continue
+        if details:
+            server_details_to_id[("details", normalize_key(details))] = record_id
+        if name:
+            server_details_to_id[("name", normalize_key(name))] = record_id
+
+
+def reserve_external_ids():
+    global servers_added_id
+    external_ids = {normalize_key(value) for value in external_servers.values()}
+    local_ids = {
+        normalize_key(row[0])
+        for row in servers_sheet.iter_rows(min_row=2, max_col=1, values_only=True)
+        if row[0] is not None
+    }
+    collisions = local_ids & external_ids
+    if collisions:
+        raise ValueError(f"ID serwerów z szablonu kolidują z CMDB/NAT: {', '.join(sorted(collisions))}")
+    for value in external_ids:
+        if value.isdecimal():
+            servers_added_id = max(servers_added_id, int(value) + 1)
+
+
+# ------------------------------------------------------------------------------
+# Funkcja główna
+def main():
+    global VERIFY_TLS
+    with open('config.json', 'r', encoding='utf-8-sig') as f:
+        config = json.load(f)
+    tufin_config = config['tufin']
+    securetrack_base = tufin_config['securetrack_test_s2-d-sv-prod-sms'].rstrip('/')
+    username = tufin_config['username']
+    password = tufin_config['password']
+    secureapp_cmdb_url = tufin_config['secureapp_CMDB']
+    secureapp_nat_url = tufin_config['secureapp_NAT']
+    VERIFY_TLS = tufin_config.get('verify_tls', False)
+    if not isinstance(VERIFY_TLS, (bool, str)) or VERIFY_TLS == "":
+        raise ValueError("tufin.verify_tls musi być wartością true/false lub ścieżką do pliku CA")
+    if VERIFY_TLS is False:
+        urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+    wb = openpyxl.load_workbook("import_applications_template.xlsx")
+    initialize_workbook(wb)
+
+    # Ładujemy zewnętrzne obiekty z API do pamięci (cache)
+    load_external_servers(secureapp_cmdb_url, secureapp_nat_url, username, password)
+    reserve_external_ids()
+
+    # Przetwarzamy tylko reguły, które spełniają wymóg polityki.
+    rules_root = get_xml(f"{securetrack_base}/rules", username, password)
+    rules_container = find_entity(rules_root, 'rules')
+    if rules_container is None:
+        raise ValueError("Brak rules w odpowiedzi z API")
+    all_rules = rules_container.findall('rule')
+    total_rules = len(all_rules)
+    print(f"Łączna liczba reguł: {total_rules}")
+    processed_valid = 0
+    for idx, rule in enumerate(all_rules, start=1):
+        if not rule_has_valid_policy(rule):
+            print(f"Reguła {idx} z {total_rules} NIE spełnia polityki. Pomijam.")
+            continue
+        processed_valid += 1
+        print(f"Przetwarzam regułę {idx} z {total_rules} (zgodna z polityką; przetworzono {processed_valid} reguł).")
+        process_connection(rule, securetrack_base, username, password, secureapp_cmdb_url, secureapp_nat_url)
+        # Zapisujemy wynik dopiero po zakończeniu, aby błąd nie zostawił częściowego eksportu.
+    wb.save("import_applications_template_modified.xlsx")
+    wb.close()
+    print("Zaktualizowano arkusze 'servers', 'services' i 'connections' w pliku import_applications_template_modified.xlsx")
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, ValueError, KeyError, ET.ParseError, requests.RequestException) as exc:
+        print(f"Błąd eksportu: {exc}", file=sys.stderr)
+        sys.exit(1)
