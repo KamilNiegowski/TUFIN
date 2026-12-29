@@ -109,7 +109,7 @@ def xml_text(elem, *paths):
 
 
 class SectionTitleLookup:
-    """Jedno pobranie wszystkich stron na urządzenie/politykę w danym eksporcie."""
+    """sectionTitle pobierany osobno dla każdej reguły (po idOnDevice), z cache."""
 
     def __init__(self, client, securetrack_base, username, password, device_name='', page_size=500):
         if type(page_size) is not int or page_size <= 0:
@@ -121,7 +121,7 @@ class SectionTitleLookup:
         self.default_device_name = device_name
         self.page_size = page_size
         self.device_names = {}
-        self.rules_by_scope = {}
+        self.titles = {}
 
     def device_name(self, rule):
         name = xml_text(rule, 'device/name', 'binding/device/name', 'binding/policy/device/name')
@@ -151,89 +151,48 @@ class SectionTitleLookup:
             'na dokładną nazwę urządzenia widoczną w GraphiQL.'
         )
 
-    def load_scope(self, device_name, policy_name):
-        scope = (device_name, policy_name)
-        if scope in self.rules_by_scope:
-            return self.rules_by_scope[scope]
-        # TQL wymaga wartości w apostrofach; cudzysłów daje "invalid syntax".
-        for value in (device_name, policy_name):
-            if "'" in value:
-                raise ValueError(f"Apostrof w nazwie nie jest obsługiwany w filtrze TQL: {value!r}")
-        rule_filter = f"device.name = '{device_name}' and policy.name = '{policy_name}'"
-        offset = 0
-        expected_count = None
-        seen_ids = set()
-        device_ids = set()
-        by_number, by_name = {}, {}
-        while True:
-            data = self.client.query(SECTION_TITLES_QUERY, {'filter': rule_filter, 'first': self.page_size, 'offset': offset})
-            rules = data.get('rules')
-            if not isinstance(rules, dict) or not isinstance(rules.get('values'), list):
-                raise ValueError('GraphQL: brak listy data.rules.values')
-            count, values = rules.get('count'), rules['values']
-            if type(count) is not int or count < 0:
-                raise ValueError('GraphQL: niepoprawne data.rules.count')
-            if expected_count is None:
-                expected_count = count
-            if count != expected_count:
-                raise ValueError('Lista reguł GraphQL zmieniła się podczas stronicowania; uruchom eksport ponownie')
-            if not values and offset < count:
-                raise ValueError('GraphQL zwrócił pustą stronę przed pobraniem wszystkich reguł')
-            for record in values:
-                if not isinstance(record, dict) or not isinstance(record.get('id'), str) or not record['id']:
-                    raise ValueError('GraphQL: reguła bez poprawnego id')
-                if record['id'] in seen_ids:
-                    raise ValueError('GraphQL powtórzył ID reguły podczas stronicowania')
-                seen_ids.add(record['id'])
-                device, policy = record.get('device'), record.get('policy')
-                if not isinstance(device, dict) or not isinstance(policy, dict):
-                    raise ValueError('GraphQL: brak urządzenia lub polityki reguły')
-                if (device.get('name') != device_name or policy.get('name') != policy_name
-                        or not isinstance(device.get('id'), str) or not device['id']):
-                    raise ValueError('GraphQL: reguła spoza żądanego urządzenia/polityki')
-                device_ids.add(device['id'])
-                if len(device_ids) > 1:
-                    raise ValueError(f'Niejednoznaczna nazwa urządzenia GraphQL: {device_name!r}')
-                if 'sectionTitle' not in record:
-                    raise ValueError('GraphQL: brak pola sectionTitle w regule')
-                application_name_from_section_title(record['sectionTitle'])
-                for field, index in [('idOnDevice', by_number), ('name', by_name)]:
-                    value = record.get(field)
-                    if value is not None and not isinstance(value, str):
-                        raise ValueError(f'GraphQL: niepoprawne pole {field}')
-                    if value and value.strip():
-                        index.setdefault(value.strip(), []).append(record)
-            offset += len(values)
-            if offset > count:
-                raise ValueError('GraphQL: liczba reguł przekracza data.rules.count')
-            if offset == count:
-                break
-        self.rules_by_scope[scope] = (by_number, by_name)
-        return by_number, by_name
-
     def title_for_rule(self, rule):
+        """Dopasowanie: REST uid -> GraphQL idOnDevice (w klamrach {}, bez względu na wielkość liter)."""
         device_name = self.device_name(rule)
         policy_name = xml_text(rule, 'binding/policy/name')
         if not policy_name:
             raise ValueError('Brak nazwy polityki w regule REST')
-        by_number, by_name = self.load_scope(device_name, policy_name)
-        number = xml_text(rule, 'rule_number', 'id_on_device', 'idOnDevice')
-        name = xml_text(rule, 'name')
-        # Nie porównujemy id REST z nieprzezroczystym id GraphQL.
-        # Numer jest identyfikatorem w obrębie urządzenia/polityki; nazwa dodatkowo
-        # sprawdza zgodność. Bez numeru nazwa musi być unikalna w tym samym zakresie.
-        candidates = by_number.get(number, []) if number else by_name.get(name, [])
-        if name and number:
-            candidates = [candidate for candidate in candidates if (candidate.get('name') or '').strip() == name]
-        if len(candidates) != 1:
+        uid = xml_text(rule, 'uid').strip('{}')
+        if not uid:
+            raise ValueError('Brak uid w regule REST')
+        # TQL wymaga wartości w apostrofach.
+        for value in (device_name, policy_name, uid):
+            if "'" in value:
+                raise ValueError(f"Apostrof nie jest obsługiwany w filtrze TQL: {value!r}")
+        key = (device_name, policy_name, uid.lower())
+        if key in self.titles:
+            return self.titles[key]
+
+        # Nie wiemy, czy TQL rozróżnia wielkość liter: próbujemy oryginał, małe i wielkie.
+        for variant in dict.fromkeys((uid, uid.lower(), uid.upper())):
+            rule_filter = (f"device.name = '{device_name}' and policy.name = '{policy_name}' "
+                           f"and idOnDevice = '{{{variant}}}'")
+            data = self.client.query(SECTION_TITLES_QUERY,
+                                     {'filter': rule_filter, 'first': self.page_size, 'offset': 0})
+            values = (data.get('rules') or {}).get('values')
+            if not isinstance(values, list):
+                raise ValueError('GraphQL: brak listy data.rules.values')
+            matches = [r for r in values
+                       if str(r.get('idOnDevice') or '').strip().strip('{}').lower() == uid.lower()]
+            if matches:
+                break
+        else:
             raise ValueError(
-                f'Nie można jednoznacznie dopasować reguły REST do GraphQL: '
-                f'urządzenie={device_name!r}, polityka={policy_name!r}, '
-                f'numer={number!r}, nazwa={name!r}, dopasowania={len(candidates)}'
-            )
-        title = candidates[0]['sectionTitle']
+                f'Brak reguły w GraphQL: urządzenie={device_name!r}, polityka={policy_name!r}, '
+                f"idOnDevice='{{{uid}}}'")
+
+        titles = {r.get('sectionTitle') for r in matches}
+        if len(titles) != 1:
+            raise ValueError(f'Różne sectionTitle dla idOnDevice={{{uid}}}: {len(matches)} dopasowań')
+        title = titles.pop()
         if not title:
-            print(f'[INFO] Reguła {name!r} nie ma sectionTitle; kolumna D pozostanie pusta.')
+            print(f'[INFO] Reguła {uid} nie ma sectionTitle; kolumna D pozostanie pusta.')
+        self.titles[key] = title
         return title
 
 # ------------------------------------------------------------------------------
