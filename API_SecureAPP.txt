@@ -6,7 +6,7 @@ import urllib3
 import openpyxl
 import sys
 from ipaddress import IPv4Network
-from urllib.parse import urlsplit
+from tufin_graphql_auth import TufinGraphQLClient
 
 # Można ustawić tufin.verify_tls w config.json na true lub ścieżkę do CA.
 # False zachowuje zgodność z dotychczasową konfiguracją środowiska.
@@ -53,10 +53,12 @@ connections_id_counter = 1
 servers_sheet = None
 services_sheet = None
 connections_sheet = None
-# Właściwe pozycje są wyznaczane z szablonu przez initialize_workbook.
+# Pozycje wyznacza initialize_workbook: pierwszy wiersz za ostatnimi danymi.
 current_row = 2
 current_row_services = 2
 current_row_connections = 2
+# Pierwszy dopisywany wiersz "services"; wszystko powyżej pochodzi z szablonu.
+services_new_from_row = 2
 
 # ------------------------------------------------------------------------------
 # Funkcja normalizująca – usuwa białe znaki i zmienia tekst na małe litery
@@ -96,83 +98,6 @@ def application_name_from_section_title(section_title):
         raise ValueError("GraphQL sectionTitle musi być tekstem lub null")
     match = APPLICATION_NAME_PATTERN.search(section_title)
     return match.group(0) if match else section_title
-
-
-def response_json(response, context):
-    try:
-        response.raise_for_status()
-        try:
-            data = response.json()
-        except ValueError as exc:
-            raise ValueError(f"{context}: odpowiedź nie jest poprawnym JSON") from exc
-        if not isinstance(data, dict):
-            raise ValueError(f"{context}: oczekiwano obiektu JSON")
-        return data
-    finally:
-        response.close()
-
-
-class GraphQLClient:
-    """Zapytania tylko do odczytu. OAuth2 wg dokumentacji Tufina; REST bez zmian."""
-
-    def __init__(self, tufin_config, securetrack_base, username, password):
-        origin = urlsplit(securetrack_base)
-        base_url = f"{origin.scheme}://{origin.netloc}"
-        self.url = tufin_config.get('securetrack_graphql_url', f'{base_url}/v2/api/sync/graphql')
-        if not isinstance(self.url, str) or not self.url.strip():
-            raise ValueError('tufin.securetrack_graphql_url musi być niepustym adresem')
-        self.url = self.url.strip().rstrip('/')
-        # Adres konsoli GraphiQL można podać w konfiguracji; POST trafia do API.
-        if self.url.endswith('/graphiql'):
-            self.url = self.url[:-len('/graphiql')] + '/graphql'
-        self.token_url = tufin_config.get('securetrack_token_url', f'{base_url}/auth/realms/tufin-realm/protocol/openid-connect/token')
-        if not isinstance(self.token_url, str) or not self.token_url.strip():
-            raise ValueError('tufin.securetrack_token_url musi być niepustym adresem')
-        self.token_url = self.token_url.strip()
-        self.username = username
-        self.password = password
-        self.client = HTTP_SESSION if HTTP_SESSION is not None else requests
-        self.token = None
-
-    def authenticate(self):
-        response = self.client.post(
-            self.token_url,
-            data={'client_id': 'admin-cli', 'grant_type': 'password',
-                  'username': self.username, 'password': self.password},
-            headers={'Accept': 'application/json'},
-            verify=VERIFY_TLS, timeout=REQUEST_TIMEOUT,
-        )
-        data = response_json(response, 'Logowanie GraphQL')
-        token = data.get('access_token')
-        if not isinstance(token, str) or not token.strip():
-            raise ValueError('Logowanie GraphQL: brak access_token w odpowiedzi')
-        self.token = token
-
-    def query(self, query, variables):
-        if self.token is None:
-            self.authenticate()
-        for attempt in range(2):
-            response = self.client.post(
-                self.url, json={'query': query, 'variables': variables},
-                headers={'Accept': 'application/json', 'Content-Type': 'application/json',
-                         'Authorization': f'Bearer {self.token}'},
-                verify=VERIFY_TLS, timeout=REQUEST_TIMEOUT,
-            )
-            # Wygaśnięty token: jedno ponowne logowanie, bez pętli ponowień.
-            if response.status_code == 401 and attempt == 0:
-                response.close()
-                self.authenticate()
-                continue
-            data = response_json(response, 'GraphQL')
-            if data.get('errors'):
-                if not isinstance(data['errors'], list):
-                    raise ValueError('GraphQL: niepoprawne pole errors w odpowiedzi')
-                messages = [str(error.get('message', 'Nieznany błąd'))
-                            for error in data['errors'] if isinstance(error, dict)]
-                raise ValueError('GraphQL: ' + ('; '.join(messages) or 'błąd zapytania'))
-            if not isinstance(data.get('data'), dict):
-                raise ValueError('GraphQL: brak obiektu data w odpowiedzi')
-            return data['data']
 
 
 def xml_text(elem, *paths):
@@ -436,6 +361,15 @@ def get_network_object_by_id(obj_id, securetrack_base, username, password):
         raise ValueError(f"Brak network_object w odpowiedzi dla ID {obj_id}")
     return net_obj
 
+def next_data_row(sheet, columns):
+    """Pierwszy wiersz za ostatnimi danymi (samo formatowanie się nie liczy)."""
+    for row in range(sheet.max_row, 1, -1):
+        if any(sheet.cell(row=row, column=c).value not in (None, "")
+               for c in range(1, columns + 1)):
+            return row + 1
+    return 2
+
+
 def write_record_to_sheet(record):
     global current_row, servers_sheet, servers_added_id
     record["id"] = servers_added_id
@@ -488,15 +422,24 @@ def resolve_service_details(service_elem):
     else:
         return ("", service_name, service_type)
 
-def find_duplicate_in_services_sheet(unique_key, column=None):
+def find_duplicate_in_services_sheet(unique_key, column, before_row=None):
+    """column: 1 = nazwa (B), 2 = details (C). Zwraca ID z kolumny A."""
     if not normalize_key(unique_key):
         return None
+    for number, row in enumerate(
+            services_sheet.iter_rows(min_row=2, max_col=5, values_only=True), start=2):
+        if before_row is not None and number >= before_row:
+            break
+        if row[0] is not None and normalize_key(row[column]) == normalize_key(unique_key):
+            return row[0]
+    return None
+
+
+def find_same_service_group(name, member_ids):
     for row in services_sheet.iter_rows(min_row=2, max_col=5, values_only=True):
-        if row[0] is None or normalize_key(row[2]) in {"", "group"}:
-            continue
-        for index in ((column,) if column is not None else (1, 2)):
-            if normalize_key(row[index]) == normalize_key(unique_key):
-                return row[0]
+        if (row[0] is not None and normalize_key(row[1]) == normalize_key(name)
+                and set(str(row[4] or "").split(";")) == set(member_ids)):
+            return row[0]
     return None
 
 def write_service_record(record):
@@ -534,23 +477,25 @@ def _process_service(service_id, securetrack_base, username, password):
     if service_elem is None:
         raise ValueError(f"Nie znaleziono usługi o ID {service_id}")
     details_value, service_name, service_type = resolve_service_details(service_elem)
-    # Słowo 'group' nie identyfikuje grupy. Dwa różne składy muszą zachować osobne ID.
-    if service_type != "group":
-        if details_value:
-            duplicate = find_duplicate_in_services_sheet(details_value, column=2)
-        elif service_type in {"udp_service", "tcp_service"}:
-            raise ValueError(f"Brak portów usługi {service_name!r} (ID {service_id})")
-        elif service_name != "unknown":
-            duplicate = find_duplicate_in_services_sheet(service_name, column=1)
-        else:
-            duplicate = None
-        if duplicate is not None:
-            return duplicate
-        if not details_value:
-            raise ValueError(
-                f"Nieobsługiwana usługa {service_name!r} (ID {service_id}, typ {service_type!r}); "
-                "brak jej definicji w szablonie services."
-            )
+    if service_type == "group":
+        # Grupa predefiniowana w szablonie: dopasowanie po nazwie.
+        duplicate = find_duplicate_in_services_sheet(service_name, 1, before_row=services_new_from_row)
+    else:
+        duplicate = find_duplicate_in_services_sheet(details_value, 2)
+        if duplicate is None and service_name != "unknown":
+            # Bez portów (np. ICMP) szukamy po nazwie w całym arkuszu; z portami tylko
+            # wśród wpisów predefiniowanych bez details, żeby nie pomylić portów.
+            candidate = find_duplicate_in_services_sheet(
+                service_name, 1, before_row=services_new_from_row if details_value else None)
+            if candidate is not None and (not details_value or any(
+                    row[0] == candidate and not row[2] for row in
+                    services_sheet.iter_rows(min_row=2, max_col=3, values_only=True))):
+                duplicate = candidate
+    if duplicate is not None:
+        return duplicate
+    if service_type != "group" and not details_value:
+        print(f"[UWAGA] Usługa {service_name!r} (ID {service_id}, typ {service_type!r}) "
+              "nie ma portów ani wpisu w szablonie; dopisuję z pustym details.")
 
     if service_type == "group":
         member_ids = []
@@ -564,6 +509,9 @@ def _process_service(service_id, securetrack_base, username, password):
                 member_ids.append(str(member_assigned_id))
         if not member_ids:
             raise ValueError(f"Pusta grupa usług: ID {service_id}")
+        duplicate = find_same_service_group(service_name, member_ids)
+        if duplicate is not None:
+            return duplicate
         record = {
             "name": service_name,
             "details": "group",
@@ -751,36 +699,25 @@ def process_connection(rule_elem, securetrack_base, username, password, secureap
 
 # ------------------------------------------------------------------------------
 # Inicjalizacja na podstawie zawartości szablonu, bez nadpisywania jego rekordów.
-def sheet_position(sheet, minimum_id):
-    next_row = 2
-    next_id = minimum_id
-    seen_ids = set()
-    for row in sheet.iter_rows(min_row=2):
-        if not any(cell.value is not None for cell in row):
-            continue
-        next_row = row[0].row + 1
-        raw_id = row[0].value
-        key = normalize_key(raw_id)
-        if not key:
-            raise ValueError(f"Brak ID w arkuszu {sheet.title}, wiersz {row[0].row}")
-        if key in seen_ids:
-            raise ValueError(f"Powtórzone ID {raw_id!r} w arkuszu {sheet.title}")
-        seen_ids.add(key)
-        if key.isdecimal():
-            next_id = max(next_id, int(key) + 1)
-    return next_row, next_id
+def next_free_id(sheet, minimum_id):
+    ids = [normalize_key(row[0]) for row in
+           sheet.iter_rows(min_row=2, max_col=1, values_only=True)]
+    return max([minimum_id] + [int(i) + 1 for i in ids if i.isdecimal()])
 
 
 def initialize_workbook(wb):
     global servers_sheet, services_sheet, connections_sheet
-    global current_row, current_row_services, current_row_connections
+    global current_row, current_row_services, current_row_connections, services_new_from_row
     global servers_added_id, services_added_id, connections_id_counter
     servers_sheet = wb["servers"]
     services_sheet = wb["services"]
     connections_sheet = wb["connections"]
-    current_row, servers_added_id = sheet_position(servers_sheet, 3)
-    current_row_services, services_added_id = sheet_position(services_sheet, 16430)
-    current_row_connections, connections_id_counter = sheet_position(connections_sheet, 1)
+    current_row = next_data_row(servers_sheet, 6)
+    current_row_services = services_new_from_row = next_data_row(services_sheet, 5)
+    current_row_connections = next_data_row(connections_sheet, 7)
+    servers_added_id = next_free_id(servers_sheet, 3)
+    services_added_id = next_free_id(services_sheet, 16430)
+    connections_id_counter = next_free_id(connections_sheet, 1)
     server_id_by_obj.clear()
     service_id_by_obj.clear()
     server_details_to_id.clear()
@@ -846,8 +783,10 @@ def run_export():
     device_name = tufin_config.get('securetrack_device_name', '')
     if not isinstance(device_name, str):
         raise ValueError('tufin.securetrack_device_name musi być tekstem')
+    graphql = TufinGraphQLClient(tufin_config, securetrack_base, username, password, verify=VERIFY_TLS)
+    graphql.authenticate()  # błąd logowania wychodzi od razu, przed pobieraniem danych
     section_titles = SectionTitleLookup(
-        GraphQLClient(tufin_config, securetrack_base, username, password),
+        graphql,
         securetrack_base, username, password, device_name=device_name.strip(),
     )
 

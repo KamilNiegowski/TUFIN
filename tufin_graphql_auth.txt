@@ -1,0 +1,144 @@
+"""Logowanie OAuth2 i zapytania do Tufin SecureTrack GraphQL.
+
+Test samego logowania (czyta config.json z bieżącego katalogu):
+    python tufin_graphql_auth.py
+"""
+import json
+import sys
+from urllib.parse import urlsplit
+
+import requests
+import urllib3
+
+TIMEOUT = (10, 90)
+CLIENT_ID = 'admin-cli'
+# Błędy Keycloaka, przy których warto spróbować drugiego sposobu wysłania client_id.
+# Przy invalid_grant (złe hasło) NIE ponawiamy, żeby nie zablokować konta.
+CLIENT_ERRORS = {'invalid_client', 'unauthorized_client'}
+
+
+class GraphQLAuthError(ValueError):
+    pass
+
+
+def _json_object(response):
+    try:
+        data = response.json()
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+class TufinGraphQLClient:
+    def __init__(self, tufin_config, securetrack_base, username, password, verify=False):
+        origin = urlsplit(securetrack_base)
+        if not origin.scheme or not origin.netloc:
+            raise GraphQLAuthError(f'Niepoprawny adres SecureTrack: {securetrack_base!r}')
+        base = f'{origin.scheme}://{origin.netloc}'
+        self.url = (tufin_config.get('securetrack_graphql_url')
+                    or f'{base}/v2/api/sync/graphql').strip().rstrip('/')
+        if self.url.endswith('/graphiql'):
+            self.url = self.url[:-len('/graphiql')] + '/graphql'
+        self.token_url = (tufin_config.get('securetrack_token_url')
+                          or f'{base}/auth/realms/tufin-realm/protocol/openid-connect/token').strip()
+        self.username = username
+        self.password = password
+        self.verify = verify
+        # Osobna sesja: cookies z REST (Basic auth) nie trafiają do logowania OAuth2.
+        self.session = requests.Session()
+        self.access_token = None
+        self.refresh_token = None
+        if verify is False:
+            urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+    def _token_request(self, data, basic_header=False):
+        kwargs = {'data': dict(data), 'headers': {'Accept': 'application/json'},
+                  'verify': self.verify, 'timeout': TIMEOUT, 'allow_redirects': False}
+        if basic_header:
+            kwargs['auth'] = (CLIENT_ID, '')
+        else:
+            kwargs['data']['client_id'] = CLIENT_ID
+        return self.session.post(self.token_url, **kwargs)
+
+    def _store_tokens(self, response):
+        data = _json_object(response) or {}
+        token = data.get('access_token')
+        if response.status_code != 200 or not token:
+            return False
+        self.access_token = token
+        self.refresh_token = data.get('refresh_token')
+        return True
+
+    def authenticate(self):
+        grant = {'grant_type': 'password', 'username': self.username, 'password': self.password}
+        response = self._token_request(grant)
+        if self._store_tokens(response):
+            return
+        if (_json_object(response) or {}).get('error') in CLIENT_ERRORS:
+            # Wariant z dokumentacji dla Postmana: klient w nagłówku Basic.
+            response = self._token_request(grant, basic_header=True)
+            if self._store_tokens(response):
+                return
+        data = _json_object(response) or {}
+        detail = ' / '.join(str(data[k]) for k in ('error', 'error_description') if data.get(k))
+        if not detail:
+            location = response.headers.get('Location')
+            detail = (f'przekierowanie na {location}' if location
+                      else 'odpowiedź: ' + response.text[:200].replace('\n', ' '))
+        raise GraphQLAuthError(
+            f'Logowanie GraphQL nieudane: HTTP {response.status_code}, {detail} '
+            f'(URL: {self.token_url}, użytkownik: {self.username})')
+
+    def _renew(self):
+        if self.refresh_token:
+            response = self._token_request(
+                {'grant_type': 'refresh_token', 'refresh_token': self.refresh_token})
+            if self._store_tokens(response):
+                return
+        self.authenticate()
+
+    def query(self, query, variables=None):
+        if self.access_token is None:
+            self.authenticate()
+        for attempt in range(2):
+            response = self.session.post(
+                self.url, json={'query': query, 'variables': variables or {}},
+                headers={'Accept': 'application/json',
+                         'Authorization': f'Bearer {self.access_token}'},
+                verify=self.verify, timeout=TIMEOUT, allow_redirects=False)
+            if response.status_code == 401 and attempt == 0:
+                self._renew()
+                continue
+            break
+        data = _json_object(response)
+        if data and data.get('errors'):
+            messages = '; '.join(str(e.get('message', e)) if isinstance(e, dict) else str(e)
+                                 for e in data['errors'])
+            raise ValueError(f'GraphQL (HTTP {response.status_code}): {messages}')
+        if response.status_code != 200 or not data or not isinstance(data.get('data'), dict):
+            raise ValueError(
+                f'GraphQL: HTTP {response.status_code} z {self.url}, odpowiedź: '
+                + response.text[:200].replace('\n', ' '))
+        return data['data']
+
+
+def main():
+    with open('config.json', 'r', encoding='utf-8-sig') as f:
+        config = json.load(f)['tufin']
+    client = TufinGraphQLClient(
+        config, config['securetrack_test_s2-d-sv-prod-sms'],
+        config['username'], config['password'], verify=config.get('verify_tls', False))
+    print(f'Token URL:   {client.token_url}')
+    print(f'GraphQL URL: {client.url}')
+    client.authenticate()
+    print('[OK] Logowanie udane.')
+    data = client.query('query { rules(filter: "") { count } }')
+    print(f"[OK] Zapytanie działa, liczba reguł: {data['rules']['count']}")
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, ValueError, KeyError, requests.RequestException) as exc:
+        print(f'[BŁĄD] {exc}', file=sys.stderr)
+        sys.exit(1)
