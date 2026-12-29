@@ -1,4 +1,7 @@
+import csv
 import json
+import os
+from datetime import datetime
 import re
 import requests
 import xml.etree.ElementTree as ET
@@ -6,7 +9,7 @@ import urllib3
 import openpyxl
 import sys
 from ipaddress import IPv4Network
-from tufin_graphql_auth import TufinGraphQLClient
+from tufin_graphql_auth import TufinGraphQLClient, GraphQLAuthError
 
 # Można ustawić tufin.verify_tls w config.json na true lub ścieżkę do CA.
 # False zachowuje zgodność z dotychczasową konfiguracją środowiska.
@@ -30,6 +33,12 @@ query SectionTitles($filter: String, $first: Int, $offset: Long) {
   }
 }
 """
+OUTPUT_XLSX = "import_applications_template_modified.xlsx"
+SKIPPED_CSV = "pominiete_reguly.csv"
+SAVE_EVERY = 100              # zapis .xlsx co tyle reguł zgodnych z polityką
+MAX_NETWORK_ERRORS = 10       # tyle błędów sieci z rzędu przerywa eksport
+skip_reasons = {}             # ID obiektu -> lista pominiętych obiektów
+rule_notes = []               # pominięte obiekty w bieżącej regule
 processing_objects = set()
 processing_services = set()
 
@@ -521,6 +530,7 @@ def _process_object(obj_id, securetrack_base, username, password, secureapp_cmdb
     is_any = normalize_key(net_obj.findtext('name')) in {"any", "all"}
     if obj_type not in {"host", "subnet", "range", "group"} and not is_any:
         print(f"[INFO] Pomijam obiekt ID {obj_id}, typ {obj_type!r}.")
+        skip_reasons[obj_id] = [f"{net_obj.findtext('name')} (ID {obj_id}, typ {obj_type or 'brak'})"]
         return "SKIP_OBJECT"
 
     details_value, _ = resolve_network_object_address(net_obj)
@@ -551,7 +561,10 @@ def _process_object(obj_id, securetrack_base, username, password, secureapp_cmdb
             member_assigned_id = process_object(member_obj_id, securetrack_base, username, password, secureapp_cmdb_url, secureapp_nat_url)
             if member_assigned_id is not None and member_assigned_id != "SKIP_OBJECT":
                 member_ids.append(str(member_assigned_id))
+        skip_reasons[obj_id] = [reason for member in net_obj.findall('member')
+                                for reason in skip_reasons.get((member.findtext('id') or '').strip(), [])]
         if not member_ids:
+            skip_reasons[obj_id] = skip_reasons[obj_id] or [f"{obj_name} (ID {obj_id}, pusta grupa)"]
             print(f"[INFO] Pomijam grupę ID {obj_id} bez obsługiwanych członków.")
             return "SKIP_OBJECT"
         record = {
@@ -587,6 +600,7 @@ def process_rule_networks(rule_elem, securetrack_base, username, password, secur
             if id_elem is not None and id_elem.text:
                 obj_id = id_elem.text.strip()
                 res = process_object(obj_id, securetrack_base, username, password, secureapp_cmdb_url, secureapp_nat_url)
+                rule_notes.extend(f"{field}: {reason}" for reason in skip_reasons.get(obj_id, []))
                 if res is not None and res != "SKIP_OBJECT":
                     ids.append(str(res))
 
@@ -642,7 +656,9 @@ def process_connection(rule_elem, securetrack_base, username, password, secureap
     # Jeśli jedno ze źródeł lub celów jest całkowicie pominięte (same nietypowe obiekty)
     if src_ids == "SKIP_RULE" or dst_ids == "SKIP_RULE":
         print(f"[INFO] Pomijam połączenie '{conn_name}' – brak obsługiwanych obiektów w source lub destination.")
-        return
+        empty = [name for name, value in (("source", src_ids), ("destination", dst_ids))
+                 if value == "SKIP_RULE"]
+        return f"brak obsługiwanych obiektów w: {', '.join(empty)}"
 
     svc_ids = process_rule_services(rule_elem, securetrack_base, username, password)
     app_name = application_name_from_section_title(section_titles.title_for_rule(rule_elem))
@@ -681,6 +697,7 @@ def initialize_workbook(wb):
     services_added_id = next_free_id(services_sheet, 16430)
     connections_id_counter = next_free_id(connections_sheet, 1)
     server_id_by_obj.clear()
+    skip_reasons.clear()
     service_id_by_obj.clear()
     server_details_to_id.clear()
     external_servers.clear()
@@ -710,6 +727,29 @@ def reserve_external_ids():
     for value in external_ids:
         if value.isdecimal():
             servers_added_id = max(servers_added_id, int(value) + 1)
+
+
+# ------------------------------------------------------------------------------
+# Zapis .xlsx i raport pominiętych reguł
+def save_workbook(wb, final=False):
+    temp = OUTPUT_XLSX + ".tmp"
+    wb.save(temp)
+    try:
+        os.replace(temp, OUTPUT_XLSX)
+        print(f"[ZAPIS] {OUTPUT_XLSX}")
+    except PermissionError:
+        if not final:
+            os.remove(temp)
+            print(f"[UWAGA] {OUTPUT_XLSX} jest otwarty, pomijam ten zapis. Zamknij plik.")
+            return
+        backup = f"import_applications_{datetime.now():%Y%m%d_%H%M%S}.xlsx"
+        os.replace(temp, backup)
+        print(f"[UWAGA] {OUTPUT_XLSX} jest otwarty, wynik zapisany jako {backup}")
+
+
+def csv_safe(value):
+    text = " ".join(str(value or "").split())
+    return "'" + text if text.startswith(("=", "+", "-", "@")) else text
 
 
 # ------------------------------------------------------------------------------
@@ -768,23 +808,59 @@ def run_export():
         all_rules = rules_container.findall('rule')
         total_rules = len(all_rules)
         print(f"Łączna liczba reguł: {total_rules}")
-        processed_valid = 0
-        for idx, rule in enumerate(all_rules, start=1):
-            if not rule_has_valid_policy(rule):
-                print(f"Reguła {idx} z {total_rules} NIE spełnia polityki. Pomijam.")
-                continue
-            processed_valid += 1
-            print(f"Przetwarzam regułę {idx} z {total_rules} (zgodna z polityką; przetworzono {processed_valid} reguł).")
-            try:
-                process_connection(rule, securetrack_base, username, password, secureapp_cmdb_url, secureapp_nat_url, section_titles)
-            except (ValueError, ET.ParseError, requests.RequestException) as exc:
-                rule_id = xml_text(rule, 'id', 'uid') or str(idx)
-                raise ValueError(f'Błąd przetwarzania reguły {rule_id}: {exc}') from exc
-        # Zapisujemy wynik dopiero po zakończeniu przetwarzania wszystkich reguł.
-        wb.save("import_applications_template_modified.xlsx")
+        processed_valid = written = skipped = partial = network_errors = 0
+        with open(SKIPPED_CSV, "w", newline="", encoding="utf-8-sig") as report_file:
+            report = csv.writer(report_file, delimiter=";")
+            report.writerow(["nr", "id", "uid", "nazwa", "polityka", "status", "kategoria", "powod"])
+
+            def log(idx, rule, status, category, reason):
+                report.writerow([idx] + [csv_safe(v) for v in (
+                    xml_text(rule, 'id'), xml_text(rule, 'uid'), xml_text(rule, 'name'),
+                    xml_text(rule, 'binding/policy/name'), status, category, reason)])
+                report_file.flush()
+
+            for idx, rule in enumerate(all_rules, start=1):
+                if not rule_has_valid_policy(rule):
+                    skipped += 1
+                    log(idx, rule, "POMINIETA", "zla polityka", "polityka spoza listy dozwolonych")
+                    continue
+                processed_valid += 1
+                print(f"Przetwarzam regułę {idx} z {total_rules} (zgodna z polityką; nr {processed_valid}).")
+                rule_notes.clear()
+                try:
+                    reason = process_connection(rule, securetrack_base, username, password,
+                                                secureapp_cmdb_url, secureapp_nat_url, section_titles)
+                    network_errors = 0
+                    if reason:
+                        skipped += 1
+                        details = "; ".join(dict.fromkeys(rule_notes))
+                        log(idx, rule, "POMINIETA", "nieobslugiwane obiekty",
+                            f"{reason}. {details}")
+                    else:
+                        written += 1
+                        if rule_notes:
+                            partial += 1
+                            log(idx, rule, "CZESCIOWO", "nieobslugiwane obiekty",
+                                "; ".join(dict.fromkeys(rule_notes)))
+                except GraphQLAuthError:
+                    save_workbook(wb, final=True)
+                    raise
+                except Exception as exc:
+                    skipped += 1
+                    network = isinstance(exc, requests.RequestException)
+                    log(idx, rule, "POMINIETA", "blad sieci/API" if network else "blad danych", exc)
+                    print(f"[BŁĄD] Reguła {idx}: {exc}")
+                    network_errors = network_errors + 1 if network else 0
+                    if network_errors >= MAX_NETWORK_ERRORS:
+                        save_workbook(wb, final=True)
+                        raise
+                if processed_valid % SAVE_EVERY == 0:
+                    save_workbook(wb)
+        save_workbook(wb, final=True)
+        print(f"Zapisane połączenia: {written} (w tym częściowo: {partial}), "
+              f"pominięte reguły: {skipped}. Szczegóły: {SKIPPED_CSV}")
     finally:
         wb.close()
-    print("Zaktualizowano arkusze 'servers', 'services' i 'connections' w pliku import_applications_template_modified.xlsx")
 
 if __name__ == '__main__':
     try:
