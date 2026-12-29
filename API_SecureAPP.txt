@@ -1,15 +1,35 @@
 import json
+import re
 import requests
 import xml.etree.ElementTree as ET
 import urllib3
 import openpyxl
 import sys
 from ipaddress import IPv4Network
+from urllib.parse import urlsplit
 
 # Można ustawić tufin.verify_tls w config.json na true lub ścieżkę do CA.
 # False zachowuje zgodność z dotychczasową konfiguracją środowiska.
 VERIFY_TLS = False
 REQUEST_TIMEOUT = (10, 90)
+HTTP_SESSION = None
+# Nie dopasowujemy pierwszych czterech cyfr dłuższego numeru, np. Line_12345.
+APPLICATION_NAME_PATTERN = re.compile(r"Line_[0-9]{2,4}(?![0-9])")
+SECTION_TITLES_QUERY = """
+query SectionTitles($filter: String, $first: Int, $offset: Long) {
+  rules(filter: $filter) {
+    count
+    values(first: $first, offset: $offset) {
+      id
+      name
+      idOnDevice
+      sectionTitle
+      device { id name }
+      policy { name }
+    }
+  }
+}
+"""
 processing_objects = set()
 processing_services = set()
 
@@ -20,7 +40,7 @@ server_id_by_obj = {}
 server_details_to_id = {}
 
 # GLOBALNY CACHE zewnętrznych obiektów pobranych z API
-external_servers = {}  # Klucze: znormalizowane wartości (details lub name), wartość: ext_id
+external_servers = {}  # Klucze: (details/name, znormalizowana wartość), wartość: ext_id
 
 # GLOBALNE ZMIENNE DLA USŁUG (services)
 services_added_id = 16430
@@ -33,9 +53,10 @@ connections_id_counter = 1
 servers_sheet = None
 services_sheet = None
 connections_sheet = None
-current_row = 2            # arkusz "servers" – wiersze od 2
-current_row_services = 257 # arkusz "services" – nowe rekordy od wiersza 257
-current_row_connections = 2# arkusz "connections" – nagłówki w wierszu 1
+# Właściwe pozycje są wyznaczane z szablonu przez initialize_workbook.
+current_row = 2
+current_row_services = 2
+current_row_connections = 2
 
 # ------------------------------------------------------------------------------
 # Funkcja normalizująca – usuwa białe znaki i zmienia tekst na małe litery
@@ -44,12 +65,19 @@ def normalize_key(key):
 
 
 def get_xml(url, username, password):
-    resp = requests.get(
+    client = HTTP_SESSION if HTTP_SESSION is not None else requests
+    resp = client.get(
         url, auth=(username, password), verify=VERIFY_TLS,
         timeout=REQUEST_TIMEOUT, headers={"Accept": "application/xml"},
     )
-    resp.raise_for_status()
-    root = ET.fromstring(resp.content)
+    try:
+        resp.raise_for_status()
+        try:
+            root = ET.fromstring(resp.content)
+        except ET.ParseError as exc:
+            raise ET.ParseError(f"Nieprawidłowy XML z {url}: {exc}") from exc
+    finally:
+        resp.close()
     # Ujednolicamy dokumenty z domyślną przestrzenią nazw XML i bez niej.
     for elem in root.iter():
         elem.tag = elem.tag.rsplit('}', 1)[-1]
@@ -58,6 +86,227 @@ def get_xml(url, username, password):
 
 def find_entity(root, tag):
     return root if root.tag == tag else root.find(f'.//{tag}')
+
+
+def application_name_from_section_title(section_title):
+    """Pierwsze Line_XX/XXX/XXXX albo cały tytuł, jeżeli nie ma dopasowania."""
+    if section_title is None:
+        return ""
+    if not isinstance(section_title, str):
+        raise ValueError("GraphQL sectionTitle musi być tekstem lub null")
+    match = APPLICATION_NAME_PATTERN.search(section_title)
+    return match.group(0) if match else section_title
+
+
+def response_json(response, context):
+    try:
+        response.raise_for_status()
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise ValueError(f"{context}: odpowiedź nie jest poprawnym JSON") from exc
+        if not isinstance(data, dict):
+            raise ValueError(f"{context}: oczekiwano obiektu JSON")
+        return data
+    finally:
+        response.close()
+
+
+class GraphQLClient:
+    """Zapytania tylko do odczytu. OAuth2 wg dokumentacji Tufina; REST bez zmian."""
+
+    def __init__(self, tufin_config, securetrack_base, username, password):
+        origin = urlsplit(securetrack_base)
+        base_url = f"{origin.scheme}://{origin.netloc}"
+        self.url = tufin_config.get('securetrack_graphql_url', f'{base_url}/v2/api/sync/graphql')
+        if not isinstance(self.url, str) or not self.url.strip():
+            raise ValueError('tufin.securetrack_graphql_url musi być niepustym adresem')
+        self.url = self.url.strip().rstrip('/')
+        # Adres konsoli GraphiQL można podać w konfiguracji; POST trafia do API.
+        if self.url.endswith('/graphiql'):
+            self.url = self.url[:-len('/graphiql')] + '/graphql'
+        self.token_url = tufin_config.get('securetrack_token_url', f'{base_url}/auth/realms/tufin-realm/protocol/openid-connect/token')
+        if not isinstance(self.token_url, str) or not self.token_url.strip():
+            raise ValueError('tufin.securetrack_token_url musi być niepustym adresem')
+        self.token_url = self.token_url.strip()
+        self.username = username
+        self.password = password
+        self.client = HTTP_SESSION if HTTP_SESSION is not None else requests
+        self.token = None
+
+    def authenticate(self):
+        response = self.client.post(
+            self.token_url,
+            data={'client_id': 'admin-cli', 'grant_type': 'password',
+                  'username': self.username, 'password': self.password},
+            headers={'Accept': 'application/json'},
+            verify=VERIFY_TLS, timeout=REQUEST_TIMEOUT,
+        )
+        data = response_json(response, 'Logowanie GraphQL')
+        token = data.get('access_token')
+        if not isinstance(token, str) or not token.strip():
+            raise ValueError('Logowanie GraphQL: brak access_token w odpowiedzi')
+        self.token = token
+
+    def query(self, query, variables):
+        if self.token is None:
+            self.authenticate()
+        for attempt in range(2):
+            response = self.client.post(
+                self.url, json={'query': query, 'variables': variables},
+                headers={'Accept': 'application/json', 'Content-Type': 'application/json',
+                         'Authorization': f'Bearer {self.token}'},
+                verify=VERIFY_TLS, timeout=REQUEST_TIMEOUT,
+            )
+            # Wygaśnięty token: jedno ponowne logowanie, bez pętli ponowień.
+            if response.status_code == 401 and attempt == 0:
+                response.close()
+                self.authenticate()
+                continue
+            data = response_json(response, 'GraphQL')
+            if data.get('errors'):
+                if not isinstance(data['errors'], list):
+                    raise ValueError('GraphQL: niepoprawne pole errors w odpowiedzi')
+                messages = [str(error.get('message', 'Nieznany błąd'))
+                            for error in data['errors'] if isinstance(error, dict)]
+                raise ValueError('GraphQL: ' + ('; '.join(messages) or 'błąd zapytania'))
+            if not isinstance(data.get('data'), dict):
+                raise ValueError('GraphQL: brak obiektu data w odpowiedzi')
+            return data['data']
+
+
+def xml_text(elem, *paths):
+    for path in paths:
+        value = elem.findtext(path, default='').strip()
+        if value:
+            return value
+    return ''
+
+
+class SectionTitleLookup:
+    """Jedno pobranie wszystkich stron na urządzenie/politykę w danym eksporcie."""
+
+    def __init__(self, client, securetrack_base, username, password, device_name='', page_size=500):
+        if type(page_size) is not int or page_size <= 0:
+            raise ValueError('Rozmiar strony GraphQL musi być dodatnią liczbą całkowitą')
+        self.client = client
+        self.securetrack_base = securetrack_base.rstrip('/')
+        self.username = username
+        self.password = password
+        self.default_device_name = device_name
+        self.page_size = page_size
+        self.device_names = {}
+        self.rules_by_scope = {}
+
+    def device_name(self, rule):
+        name = xml_text(rule, 'device/name', 'binding/device/name', 'binding/policy/device/name')
+        if name:
+            return name
+        device_id = xml_text(rule, 'device/id', 'binding/device/id', 'binding/policy/device/id', 'device_id')
+        if not device_id:
+            match = re.search(r'/devices/([^/]+)(?:/|$)', self.securetrack_base)
+            device_id = match.group(1) if match else ''
+        if device_id:
+            if device_id not in self.device_names:
+                marker = '/securetrack/api'
+                if marker in self.securetrack_base:
+                    api_base = self.securetrack_base.split(marker, 1)[0] + marker
+                else:
+                    api_base = self.securetrack_base.split('/devices/', 1)[0]
+                device = find_entity(get_xml(f'{api_base}/devices/{device_id}', self.username, self.password), 'device')
+                name = xml_text(device, 'name') if device is not None else ''
+                if not name:
+                    raise ValueError(f'Brak nazwy urządzenia REST o ID {device_id}')
+                self.device_names[device_id] = name
+            return self.device_names[device_id]
+        if self.default_device_name:
+            return self.default_device_name
+        raise ValueError(
+            'Brak urządzenia w regule REST. Ustaw tufin.securetrack_device_name '
+            'na dokładną nazwę urządzenia widoczną w GraphiQL.'
+        )
+
+    def load_scope(self, device_name, policy_name):
+        scope = (device_name, policy_name)
+        if scope in self.rules_by_scope:
+            return self.rules_by_scope[scope]
+        # Wartości są literałami TQL; query i zmienne przesyłamy oddzielnie.
+        rule_filter = f'device.name = {json.dumps(device_name, ensure_ascii=False)} and policy.name = {json.dumps(policy_name, ensure_ascii=False)}'
+        offset = 0
+        expected_count = None
+        seen_ids = set()
+        device_ids = set()
+        by_number, by_name = {}, {}
+        while True:
+            data = self.client.query(SECTION_TITLES_QUERY, {'filter': rule_filter, 'first': self.page_size, 'offset': offset})
+            rules = data.get('rules')
+            if not isinstance(rules, dict) or not isinstance(rules.get('values'), list):
+                raise ValueError('GraphQL: brak listy data.rules.values')
+            count, values = rules.get('count'), rules['values']
+            if type(count) is not int or count < 0:
+                raise ValueError('GraphQL: niepoprawne data.rules.count')
+            if expected_count is None:
+                expected_count = count
+            if count != expected_count:
+                raise ValueError('Lista reguł GraphQL zmieniła się podczas stronicowania; uruchom eksport ponownie')
+            if not values and offset < count:
+                raise ValueError('GraphQL zwrócił pustą stronę przed pobraniem wszystkich reguł')
+            for record in values:
+                if not isinstance(record, dict) or not isinstance(record.get('id'), str) or not record['id']:
+                    raise ValueError('GraphQL: reguła bez poprawnego id')
+                if record['id'] in seen_ids:
+                    raise ValueError('GraphQL powtórzył ID reguły podczas stronicowania')
+                seen_ids.add(record['id'])
+                device, policy = record.get('device'), record.get('policy')
+                if not isinstance(device, dict) or not isinstance(policy, dict):
+                    raise ValueError('GraphQL: brak urządzenia lub polityki reguły')
+                if (device.get('name') != device_name or policy.get('name') != policy_name
+                        or not isinstance(device.get('id'), str) or not device['id']):
+                    raise ValueError('GraphQL: reguła spoza żądanego urządzenia/polityki')
+                device_ids.add(device['id'])
+                if len(device_ids) > 1:
+                    raise ValueError(f'Niejednoznaczna nazwa urządzenia GraphQL: {device_name!r}')
+                if 'sectionTitle' not in record:
+                    raise ValueError('GraphQL: brak pola sectionTitle w regule')
+                application_name_from_section_title(record['sectionTitle'])
+                for field, index in [('idOnDevice', by_number), ('name', by_name)]:
+                    value = record.get(field)
+                    if value is not None and not isinstance(value, str):
+                        raise ValueError(f'GraphQL: niepoprawne pole {field}')
+                    if value and value.strip():
+                        index.setdefault(value.strip(), []).append(record)
+            offset += len(values)
+            if offset > count:
+                raise ValueError('GraphQL: liczba reguł przekracza data.rules.count')
+            if offset == count:
+                break
+        self.rules_by_scope[scope] = (by_number, by_name)
+        return by_number, by_name
+
+    def title_for_rule(self, rule):
+        device_name = self.device_name(rule)
+        policy_name = xml_text(rule, 'binding/policy/name')
+        if not policy_name:
+            raise ValueError('Brak nazwy polityki w regule REST')
+        by_number, by_name = self.load_scope(device_name, policy_name)
+        number = xml_text(rule, 'rule_number', 'id_on_device', 'idOnDevice')
+        name = xml_text(rule, 'name')
+        # Nie porównujemy id REST z nieprzezroczystym id GraphQL.
+        # Numer jest identyfikatorem w obrębie urządzenia/polityki; nazwa dodatkowo
+        # sprawdza zgodność. Bez numeru nazwa musi być unikalna w tym samym zakresie.
+        candidates = by_number.get(number, []) if number else by_name.get(name, [])
+        if name and number:
+            candidates = [candidate for candidate in candidates if (candidate.get('name') or '').strip() == name]
+        if len(candidates) != 1:
+            raise ValueError(
+                f'Nie można jednoznacznie dopasować reguły REST do GraphQL: '
+                f'urządzenie={device_name!r}, polityka={policy_name!r}, '
+                f'numer={number!r}, nazwa={name!r}, dopasowania={len(candidates)}'
+            )
+        title = candidates[0]['sectionTitle']
+        if not title:
+            print(f'[INFO] Reguła {name!r} nie ma sectionTitle; kolumna D pozostanie pusta.')
+        return title
 
 # ------------------------------------------------------------------------------
 # Funkcja przeliczająca maskę sieciową na prefix (np. 255.255.255.0 -> "24")
@@ -139,7 +388,7 @@ def rule_has_valid_policy(rule_elem):
 
 # ------------------------------------------------------------------------------
 # Funkcja przetwarzająca obiekty sieciowe
-# Dla podstawowych typów (host, subnet, range, group) wynik to adres (np. IP, subnet, zakres).
+# Dla host/subnet/range wynik to adres; członków grup rozwiązuje process_object.
 # Dla obiektów nietypowych – sprawdzamy pole class_name; jeśli puste, zwracamy pusty ciąg.
 def resolve_network_object_address(net_obj_elem):
     obtained_from_non_basic = False
@@ -213,12 +462,12 @@ def get_service_by_id(service_id, securetrack_base, username, password):
     return service_elem
 
 def resolve_service_details(service_elem):
-    type_elem = service_elem.find('type')
-    if type_elem is None or not type_elem.text:
-        return ("", "unknown", None)
-    service_type = type_elem.text.strip().lower()
     name_elem = service_elem.find('name')
     service_name = name_elem.text.strip() if (name_elem is not None and name_elem.text) else "unknown"
+    type_elem = service_elem.find('type')
+    if type_elem is None or not type_elem.text:
+        return ("", service_name, None)
+    service_type = type_elem.text.strip().lower()
     if service_type in ("udp_service", "tcp_service"):
         protocol = "udp" if service_type == "udp_service" else "tcp"
         min_elem = service_elem.find('min')
@@ -243,7 +492,7 @@ def find_duplicate_in_services_sheet(unique_key, column=None):
     if not normalize_key(unique_key):
         return None
     for row in services_sheet.iter_rows(min_row=2, max_col=5, values_only=True):
-        if row[0] is None or normalize_key(row[2]) == "group":
+        if row[0] is None or normalize_key(row[2]) in {"", "group"}:
             continue
         for index in ((column,) if column is not None else (1, 2)):
             if normalize_key(row[index]) == normalize_key(unique_key):
@@ -322,7 +571,6 @@ def _process_service(service_id, securetrack_base, username, password):
             "member id": ";".join(dict.fromkeys(member_ids))
         }
         write_service_record(record)
-        service_id_by_obj[service_id] = record["id"]
         return record["id"]
     else:
         record = {
@@ -332,7 +580,6 @@ def _process_service(service_id, securetrack_base, username, password):
             "member id": ""
         }
         write_service_record(record)
-        service_id_by_obj[service_id] = record["id"]
         return record["id"]
 
 # ------------------------------------------------------------------------------
@@ -467,26 +714,28 @@ def write_connection_record(record):
         record.get("destination IDs")
     ]
     for col_index, value in enumerate(row_data, start=1):
-        connections_sheet.cell(row=current_row_connections, column=col_index, value=value)
+        cell = connections_sheet.cell(row=current_row_connections, column=col_index, value=value)
+        if col_index == 4 and isinstance(value, str):
+            # sectionTitle jest nazwą aplikacji, także gdy zaczyna się od '='.
+            cell.data_type = 's'
     current_row_connections += 1
     connections_id_counter += 1
 
-def process_connection(rule_elem, securetrack_base, username, password, secureapp_cmdb_url, secureapp_nat_url):
+def process_connection(rule_elem, securetrack_base, username, password, secureapp_cmdb_url, secureapp_nat_url, section_titles):
     global connections_id_counter
     name_elem = rule_elem.find('name')
     conn_name = name_elem.text.strip() if (name_elem is not None and name_elem.text) else ""
-    uid_elem = rule_elem.find('uid')
-    app_name = uid_elem.text.strip() if (uid_elem is not None and uid_elem.text) else ""
 
     src_ids = process_rule_networks(rule_elem, securetrack_base, username, password, secureapp_cmdb_url, secureapp_nat_url, "src_network")
     dst_ids = process_rule_networks(rule_elem, securetrack_base, username, password, secureapp_cmdb_url, secureapp_nat_url, "dst_network")
 
     # Jeśli jedno ze źródeł lub celów jest całkowicie pominięte (same nietypowe obiekty)
     if src_ids == "SKIP_RULE" or dst_ids == "SKIP_RULE":
-        print(f"[INFO] Pomijam połączenie '{conn_name}' – tylko nietypowe obiekty w source lub destination.")
+        print(f"[INFO] Pomijam połączenie '{conn_name}' – brak obsługiwanych obiektów w source lub destination.")
         return
 
     svc_ids = process_rule_services(rule_elem, securetrack_base, username, password)
+    app_name = application_name_from_section_title(section_titles.title_for_rule(rule_elem))
 
     record = {
         "id": connections_id_counter,
@@ -567,6 +816,18 @@ def reserve_external_ids():
 # ------------------------------------------------------------------------------
 # Funkcja główna
 def main():
+    global HTTP_SESSION
+    previous_session = HTTP_SESSION
+    # Jedna pula połączeń dla całego eksportu; auth, TLS i timeout pozostają bez zmian.
+    with requests.Session() as session:
+        HTTP_SESSION = session
+        try:
+            run_export()
+        finally:
+            HTTP_SESSION = previous_session
+
+
+def run_export():
     global VERIFY_TLS
     with open('config.json', 'r', encoding='utf-8-sig') as f:
         config = json.load(f)
@@ -582,32 +843,46 @@ def main():
     if VERIFY_TLS is False:
         urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
+    device_name = tufin_config.get('securetrack_device_name', '')
+    if not isinstance(device_name, str):
+        raise ValueError('tufin.securetrack_device_name musi być tekstem')
+    section_titles = SectionTitleLookup(
+        GraphQLClient(tufin_config, securetrack_base, username, password),
+        securetrack_base, username, password, device_name=device_name.strip(),
+    )
+
     wb = openpyxl.load_workbook("import_applications_template.xlsx")
-    initialize_workbook(wb)
+    try:
+        initialize_workbook(wb)
 
-    # Ładujemy zewnętrzne obiekty z API do pamięci (cache)
-    load_external_servers(secureapp_cmdb_url, secureapp_nat_url, username, password)
-    reserve_external_ids()
+        # Ładujemy zewnętrzne obiekty z API do pamięci (cache)
+        load_external_servers(secureapp_cmdb_url, secureapp_nat_url, username, password)
+        reserve_external_ids()
 
-    # Przetwarzamy tylko reguły, które spełniają wymóg polityki.
-    rules_root = get_xml(f"{securetrack_base}/rules", username, password)
-    rules_container = find_entity(rules_root, 'rules')
-    if rules_container is None:
-        raise ValueError("Brak rules w odpowiedzi z API")
-    all_rules = rules_container.findall('rule')
-    total_rules = len(all_rules)
-    print(f"Łączna liczba reguł: {total_rules}")
-    processed_valid = 0
-    for idx, rule in enumerate(all_rules, start=1):
-        if not rule_has_valid_policy(rule):
-            print(f"Reguła {idx} z {total_rules} NIE spełnia polityki. Pomijam.")
-            continue
-        processed_valid += 1
-        print(f"Przetwarzam regułę {idx} z {total_rules} (zgodna z polityką; przetworzono {processed_valid} reguł).")
-        process_connection(rule, securetrack_base, username, password, secureapp_cmdb_url, secureapp_nat_url)
-        # Zapisujemy wynik dopiero po zakończeniu, aby błąd nie zostawił częściowego eksportu.
-    wb.save("import_applications_template_modified.xlsx")
-    wb.close()
+        # Przetwarzamy tylko reguły, które spełniają wymóg polityki.
+        rules_root = get_xml(f"{securetrack_base}/rules", username, password)
+        rules_container = find_entity(rules_root, 'rules')
+        if rules_container is None:
+            raise ValueError("Brak rules w odpowiedzi z API")
+        all_rules = rules_container.findall('rule')
+        total_rules = len(all_rules)
+        print(f"Łączna liczba reguł: {total_rules}")
+        processed_valid = 0
+        for idx, rule in enumerate(all_rules, start=1):
+            if not rule_has_valid_policy(rule):
+                print(f"Reguła {idx} z {total_rules} NIE spełnia polityki. Pomijam.")
+                continue
+            processed_valid += 1
+            print(f"Przetwarzam regułę {idx} z {total_rules} (zgodna z polityką; przetworzono {processed_valid} reguł).")
+            try:
+                process_connection(rule, securetrack_base, username, password, secureapp_cmdb_url, secureapp_nat_url, section_titles)
+            except (ValueError, ET.ParseError, requests.RequestException) as exc:
+                rule_id = xml_text(rule, 'id', 'uid') or str(idx)
+                raise ValueError(f'Błąd przetwarzania reguły {rule_id}: {exc}') from exc
+        # Zapisujemy wynik dopiero po zakończeniu przetwarzania wszystkich reguł.
+        wb.save("import_applications_template_modified.xlsx")
+    finally:
+        wb.close()
     print("Zaktualizowano arkusze 'servers', 'services' i 'connections' w pliku import_applications_template_modified.xlsx")
 
 if __name__ == '__main__':

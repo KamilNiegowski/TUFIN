@@ -1,0 +1,87 @@
+API_SecureAPP — sectionTitle przez GraphQL
+
+Pliki
+-----
+Kod źródłowy przechowujemy i edytujemy jako API_SecureAPP.txt.
+Przed sprawdzeniem lub uruchomieniem zmień nazwę na API_SecureAPP.py,
+a po zakończeniu przywróć API_SecureAPP.txt.
+
+Kolumna D arkusza connections
+----------------------------
+Skrypt pobiera sectionTitle przez GraphQL.
+Pierwsze dopasowanie Line_[0-9]{2,4}(?![0-9]) staje się nazwą aplikacji:
+  "Opis Line_12 — produkcja" -> "Line_12"
+  "Opis Line_123"            -> "Line_123"
+  "Line_1234"                -> "Line_1234"
+  "Line_12345 — opis"        -> "Line_12345 — opis" (cały tytuł)
+  "Inna sekcja"             -> "Inna sekcja" (cały tytuł)
+Wzorzec rozróżnia wielkość liter. Cyfry muszą wystąpić bezpośrednio po Line_.
+Jeżeli tytuł ma kilka pasujących oznaczeń, wybierane jest pierwsze.
+Pusty sectionTitle albo null pozostawia pustą komórkę z komunikatem w konsoli.
+Brak pola sectionTitle, błąd API i brak dopasowanej reguły są błędami eksportu;
+nie są traktowane jak tytuł bez pasującego wzorca.
+
+Konfiguracja
+------------
+Dotychczasowe pola config.json, logowanie REST, TLS, limity czasu,
+filtrowanie polityk, obsługa obiektów/usług i numeracja rekordów pozostają
+takie jak przed dodaniem GraphQL.
+
+Domyślne adresy są wyznaczane z hosta istniejącego pola:
+  tufin.securetrack_test_s2-d-sv-prod-sms
+GraphQL API:
+  https://HOST/v2/api/sync/graphql
+OAuth2:
+  https://HOST/auth/realms/tufin-realm/protocol/openid-connect/token
+
+GraphQL używa istniejących tufin.username i tufin.password do uzyskania
+tokenu OAuth2 (client_id=admin-cli), zgodnie z dokumentacją Tufina.
+Token pozostaje w pamięci, jest używany wielokrotnie, a po HTTP 401
+skrypt jednokrotnie ponawia logowanie. Nie zmienia uprawnień użytkownika
+ani konfiguracji serwera. Korzysta z tej samej wartości tufin.verify_tls.
+
+Opcjonalne pola w istniejącym obiekcie "tufin":
+  "securetrack_graphql_url": "https://HOST/v2/api/sync/graphql"
+  "securetrack_token_url": "https://HOST/auth/realms/tufin-realm/protocol/openid-connect/token"
+  "securetrack_device_name": "DOKLADNA_NAZWA_URZADZENIA_Z_GRAPHIQL"
+
+Adres kończący się na /graphiql jest automatycznie zamieniany na /graphql.
+Nazwę urządzenia podaj tylko wtedy, gdy brakuje jej i jego ID w odpowiedzi
+REST oraz ID urządzenia w adresie API. Musi to być urządzenie odpowiadające
+eksportowanym regułom. Jest to ustawienie dla eksportu jednego urządzenia;
+przy eksporcie wielu urządzeń każda reguła musi zawierać własne urządzenie.
+
+Mapowanie i optymalizacja
+------------------------
+ID REST nie jest porównywane z ID GraphQL, ponieważ są to różne identyfikatory.
+Reguła jest szukana w obrębie dokładnej nazwy urządzenia i polityki.
+Jeśli REST udostępnia rule_number (lub id_on_device/idOnDevice), skrypt
+porównuje go z idOnDevice GraphQL i dodatkowo sprawdza nazwę reguły.
+Przy braku numeru wymagana jest unikalna nazwa reguły w tym zakresie.
+Brak dopasowania, kilka dopasowań lub różne urządzenia o tej samej nazwie
+powodują zgłoszenie błędu, bez przypisywania przypadkowego tytułu.
+Przed użyciem na rzeczywistych danych sprawdź zgodność numerów reguł
+w REST i GraphQL; lokalne testy nie zastępują tej weryfikacji.
+
+Tytuły pobierane są po maksymalnie 500 rekordów, raz na parę
+urządzenie/polityka. Offset zwiększa się o faktyczną liczbę odpowiedzi,
+więc mniejszy limit narzucony przez serwer nie obcina listy.
+Odpowiedzi są indeksowane i zapamiętywane do końca eksportu.
+Nazwa urządzenia pobierana przez REST także jest zapamiętywana.
+Reguły pominięte przez dotychczasowe warunki nie powodują zapytań GraphQL.
+Jedna sesja HTTP wykorzystuje ponownie połączenia w obrębie całego eksportu.
+Odpowiedzi HTTP, sesja i skoroszyt są zamykane także przy wyjątkach.
+
+Testy lokalne (bez połączenia z Tufinem)
+--------------------------------------
+Po zmianie API_SecureAPP.txt na API_SecureAPP.py uruchom:
+  .venv\Scripts\python.exe -m unittest discover -s tests -v
+Następnie przywróć rozszerzenie .txt, również jeżeli testy zgłoszą błąd.
+Zależności: requests i openpyxl.
+
+Dokumentacja wykorzystana do integracji
+-------------------------------------
+https://forum.tufin.com/support/kc/latest/Content/ST2/API/OAuth2.htm
+https://forum.tufin.com/support/kc/GraphQL/R25-2/
+https://forum.tufin.com/support/kc/aurora/Content/ST2/TQL/TQLFieldsRuleViewer.htm
+Punktem wyjścia dla zapytania jest zapytanie z przesłanego zrzutu GraphiQL.
