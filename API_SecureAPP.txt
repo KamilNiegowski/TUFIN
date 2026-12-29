@@ -155,8 +155,11 @@ class SectionTitleLookup:
         scope = (device_name, policy_name)
         if scope in self.rules_by_scope:
             return self.rules_by_scope[scope]
-        # Wartości są literałami TQL; query i zmienne przesyłamy oddzielnie.
-        rule_filter = f'device.name = {json.dumps(device_name, ensure_ascii=False)} and policy.name = {json.dumps(policy_name, ensure_ascii=False)}'
+        # TQL wymaga wartości w apostrofach; cudzysłów daje "invalid syntax".
+        for value in (device_name, policy_name):
+            if "'" in value:
+                raise ValueError(f"Apostrof w nazwie nie jest obsługiwany w filtrze TQL: {value!r}")
+        rule_filter = f"device.name = '{device_name}' and policy.name = '{policy_name}'"
         offset = 0
         expected_count = None
         seen_ids = set()
